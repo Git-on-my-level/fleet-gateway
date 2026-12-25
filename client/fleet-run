@@ -246,7 +246,7 @@ request POST /jobs "$tmp/body" -H 'Content-Type: application/json' --data-binary
 job_id=$(field "$tmp/body" job_id)
 case "$job_id" in *[!a-f0-9]*) bad_response ;; esac
 [ "${#job_id}" -eq 32 ] || bad_response
-id=$job_id; next="fleet-run status $id"
+id=$job_id; sent=true; next="fleet-run status $id"
 if [ "$wait_job" -eq 0 ]; then
     if [ "$json" -eq 1 ]; then emit "$tmp/body"; else echo "$id"; fi
     exit 0
