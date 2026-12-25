@@ -55,6 +55,8 @@ Requires Bash 3.2+, curl, tar, and Python 3. All curl requests have a 40-second
 limit. Run waits and polls every five seconds, prints progress/log tail/exit code
 to stderr, and extracts a validated archive into a fresh
 `./fleet-run-artifacts-<id>/`. `--json` prints the terminal status as JSON.
+`fleet-run --help` and `fleet-run help COMMAND` list commands and flags; flags
+work in any position. Put `--` before a script that starts with a dash.
 
 ```bash
 fleet-run run 'git --version; echo output > work/result.txt' --timeout 120
@@ -65,8 +67,22 @@ fleet-run cancel JOB_ID
 fleet-run whoami
 ```
 
-Exit codes: 0 successful operation/job, 1 failed/timed-out/cancelled job, 2
-usage/transport/HTTP error. `status` returns one current snapshot for reconnecting;
+| Exit | Meaning |
+| --- | --- |
+| 0 | successful operation or job |
+| 1 | job failed or was cancelled |
+| 2 | bad arguments, or request rejected by the gateway (HTTP 400/413) |
+| 3 | missing or invalid config, auth refused, or job not found |
+| 4 | job finished, but its artifacts were refused (unsafe archive, existing directory) |
+| 6 | gateway unreachable, unhealthy, or other HTTP error |
+| 8 | job hit its time limit, or the gateway did not answer in time |
+
+An error is one stderr line of at most 300 bytes with empty stdout. With `--json`
+it is `{"code","message","retryable","write_sent","next"}`; `run` may print
+progress lines before it. If a submission's outcome is unknown, `next` gives the
+`--key` to reuse so that a retry cannot start a second job.
+
+`status` returns one current snapshot for reconnecting;
 `log` downloads current log bytes. A cancel response can be `202 cancelling` if
 Docker cleanup is still pending; poll status until terminal.
 
@@ -165,8 +181,9 @@ On macOS or Linux with Docker, tests build and reuse `fleet-gateway-worker:1`,
 choose a free localhost port, use temporary state, and remove their own containers.
 
 ```bash
-python3 -m py_compile gateway/fleet_gateway.py tests/integration.py
+python3 -m py_compile gateway/fleet_gateway.py tests/*.py
 for file in install.sh uninstall.sh client/fleet-run tests/*.sh; do bash -n "$file"; done
+python3 tests/client_test.py  # no Docker needed
 tests/smoke.sh
 tests/timeout-test.sh
 tests/installer-dryrun.sh
