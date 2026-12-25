@@ -1,57 +1,256 @@
 #!/usr/bin/env bash
 set -euo pipefail
-usage() { echo 'Usage: fleet-run run "script" [--timeout S] [--no-wait] [--json] [--host URL] | status|cancel|log ID [--host URL] | health|whoami [--host URL]' >&2; exit 2; }
-fail() { echo "fleet-run: $*" >&2; exit 2; }
-command -v python3 >/dev/null || fail 'python3 is required'
-[ "$#" -gt 0 ] || usage
-verb=$1; shift
-arg=; host=${FLEET_GATEWAY_HOST:-}; timeout=900; wait_job=1; json=0
-case "$verb" in
-    run|status|cancel|log) [ "$#" -gt 0 ] || usage; arg=$1; shift ;;
-    health|whoami) ;;
-    *) usage ;;
-esac
-while [ "$#" -gt 0 ]; do
+
+show_help() {
     case "$1" in
-        --host) [ "$#" -ge 2 ] || usage; host=$2; shift 2 ;;
-        --timeout) [ "$#" -ge 2 ] || usage; timeout=$2; shift 2 ;;
-        --no-wait) wait_job=0; shift ;;
-        --json) json=1; shift ;;
-        *) usage ;;
+    run) cat <<'HELP' ;;
+Usage: fleet-run run 'SCRIPT' [flags]
+Run a shell script in a disposable container; wait, then fetch its artifacts.
+
+Example: fleet-run run 'make test > work/out.txt' --timeout 600
+
+  --timeout S   job time limit in seconds, 1-3600 (default 900)
+  --no-wait     print the job ID and return immediately
+  --key KEY     idempotency key; reusing it never starts a second job
+  --json        print the final status (or submission) as JSON
+  --host URL    gateway (default: $FLEET_GATEWAY_HOST)
+
+Put outputs in /work/work/; they land in ./fleet-run-artifacts-JOB_ID/.
+Use `--` before a script that starts with a dash.
+HELP
+    status) cat <<'HELP' ;;
+Usage: fleet-run status JOB_ID [--host URL]
+Print one JSON snapshot of a job. Exits 1 if it failed or was cancelled, 8 if
+it timed out, otherwise 0 (including queued and running).
+
+Example: fleet-run status 0123456789abcdef0123456789abcdef
+HELP
+    log) cat <<'HELP' ;;
+Usage: fleet-run log JOB_ID [--json] [--host URL]
+Print the job's current log. --json wraps it as {"job_id","truncated","log"}.
+
+Example: fleet-run log 0123456789abcdef0123456789abcdef
+HELP
+    cancel) cat <<'HELP' ;;
+Usage: fleet-run cancel JOB_ID [--host URL]
+Cancel a job and print its state as JSON. If the state is "cancelling",
+check it again with `fleet-run status JOB_ID`.
+
+Example: fleet-run cancel 0123456789abcdef0123456789abcdef
+HELP
+    health) cat <<'HELP' ;;
+Usage: fleet-run health [--host URL]
+Print gateway health as JSON. Exits 6 if the gateway is down or unhealthy.
+
+Example: fleet-run health --host http://100.64.0.1:9494
+HELP
+    whoami) cat <<'HELP' ;;
+Usage: fleet-run whoami [--host URL]
+Print the caller identity seen by the gateway as JSON.
+
+Example: fleet-run whoami
+HELP
+    ''|help) cat <<'HELP' ;;
+fleet-run - run shell scripts on a fleet gateway
+
+Usage: fleet-run COMMAND [flags]
+
+Core commands:
+  run 'SCRIPT'    run a script, wait, and fetch its artifacts
+  status JOB_ID   show a job's state
+  log JOB_ID      print a job's log
+  cancel JOB_ID   cancel a job
+
+Gateway commands:
+  health          check the gateway
+  whoami          show your identity as the gateway sees it
+
+Flags (any position):
+  --host URL            gateway (default: $FLEET_GATEWAY_HOST)
+  --json                JSON results and errors (same as --output json)
+  --output json|text    choose the output format
+  -h, --help            show help, also `fleet-run help COMMAND`
+
+Exit codes:
+  0 ok   1 job failed or cancelled   2 bad arguments
+  3 missing config, auth, or job not found   4 artifacts refused
+  6 gateway unreachable or HTTP error   8 job or request timed out
+
+Example: fleet-run run 'echo hi > work/hi.txt'
+HELP
+    *) return 1 ;;
     esac
+}
+
+json=0; sent=false; tmp=
+# Reduce text to a bounded, printable ASCII string that is safe inside JSON.
+clean() { printf '%s' "$1" | LC_ALL=C tr -c ' -~' '?' | tr '"\\' "'/" | cut -c "1-$2"; }
+# fail EXIT CODE MESSAGE NEXT [RETRYABLE]: one stderr line, at most 300 bytes.
+fail() {
+    local message next
+    message=$(clean "$3" 110); next=$(clean "$4" 80)
+    if [ "$json" -eq 1 ]; then
+        printf '{"code":"%s","message":"%s","retryable":%s,"write_sent":%s,"next":"%s"}\n' \
+            "$2" "$message" "${5:-false}" "$sent" "$next" >&2
+    else
+        printf 'fleet-run: %s; try: %s\n' "$message" "$next" >&2
+    fi
+    exit "$1"
+}
+
+bad=; help=0; raw=0; verb=; arg=; nargs=0; run_flag=
+host=${FLEET_GATEWAY_HOST:-}; timeout=900; wait_job=1; key=
+[ "$#" -gt 0 ] || help=1
+# Remember only the first usage error, so that a later --json still applies to it.
+while [ "$#" -gt 0 ]; do
+    token=$1; shift
+    if [ "$raw" -eq 0 ]; then
+        case "$token" in
+            --) raw=1; continue ;;
+            -h|--help) help=1; continue ;;
+            --json) json=1; continue ;;
+            --no-wait) wait_job=0; run_flag=$token; continue ;;
+            --host|--timeout|--key|--output)
+                case "${1:-}" in ''|-*) bad=${bad:-"flag $token needs a value"}; continue ;; esac
+                case "$token" in
+                    --host) host=$1 ;;
+                    --timeout) timeout=$1; run_flag=$token ;;
+                    --key) key=$1; run_flag=$token ;;
+                    --output) case "$1" in
+                        json) json=1 ;;
+                        text) json=0 ;;
+                        *) bad=${bad:-"--output must be json or text, not '$1'"} ;;
+                    esac ;;
+                esac
+                shift; continue ;;
+            -*) bad=${bad:-"unknown flag '$token'"}; continue ;;
+        esac
+    fi
+    if [ -z "$verb" ]; then verb=$token
+    elif [ "$nargs" -eq 0 ]; then arg=$token; nargs=1
+    else bad=${bad:-"unexpected argument '$token'"}
+    fi
 done
-[ -n "$host" ] || fail 'set FLEET_GATEWAY_HOST or pass --host URL'
+
+case "$verb" in
+    run|status|log|cancel|health|whoami) topic=$verb; next="fleet-run help $verb" ;;
+    help) topic=$arg; help=1; next='fleet-run help' ;;
+    '') topic=; next='fleet-run help'; [ "$help" -eq 1 ] || bad=${bad:-'missing command'} ;;
+    *) fail 2 usage "unknown command '$verb'" 'fleet-run help' ;;
+esac
+[ -z "$bad" ] || fail 2 usage "$bad" "$next"
+if [ "$help" -eq 1 ]; then
+    show_help "$topic" || fail 2 usage "unknown command '$topic'" 'fleet-run help'
+    exit 0
+fi
+[ "$verb" = run ] || [ -z "$run_flag" ] || fail 2 usage "flag $run_flag is only valid with run" "$next"
+case "$verb" in
+    run)
+        [ -n "$arg" ] || fail 2 usage "missing script; usage: fleet-run run 'SCRIPT' [flags]" "$next"
+        case "$timeout" in *[!0-9]*|?????*) timeout=0 ;; esac
+        timeout=$((10#$timeout))
+        if [ "$timeout" -lt 1 ] || [ "$timeout" -gt 3600 ]; then
+            fail 2 usage '--timeout must be an integer from 1 to 3600' "$next"
+        fi ;;
+    status|log|cancel)
+        [ -n "$arg" ] || fail 2 usage "missing job ID; usage: fleet-run $verb JOB_ID" "$next"
+        case "$arg" in *[!a-f0-9]*) valid=0 ;; *) valid=${#arg} ;; esac
+        [ "$valid" -eq 32 ] || fail 2 usage "invalid job ID '$arg' (expected 32 hex characters)" "$next" ;;
+    *) [ "$nargs" -eq 0 ] || fail 2 usage "unexpected argument '$arg'" "$next" ;;
+esac
+
+for tool in python3 curl tar; do
+    command -v "$tool" >/dev/null || fail 3 missing_dependency "$tool is required" 'fleet-run help'
+done
+[ -n "$host" ] || fail 3 missing_config 'no gateway; set FLEET_GATEWAY_HOST or pass --host URL' \
+    'fleet-run health --host http://NODE:9494'
 case "$host" in http://*|https://*) ;; *) host="http://$host" ;; esac
 host=${host%/}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-request() {
-    method=$1; path=$2; output=$3
-    shift 3
-    if ! code=$(curl --silent --show-error --connect-timeout 5 --max-time 40 -D "$tmp/headers" -o "$output" -w '%{http_code}' -X "$method" "$host$path" "$@"); then
-        fail 'transport error'
+next='fleet-run health'; id=; own_key=1
+[ -n "$key" ] || own_key=0
+
+# After an uncertain write, rerunning `run` is only safe with the same key.
+fail_request() {
+    local retryable=$4
+    if [ "$verb" = run ] && [ "$sent" = true ] && [ "$own_key" -eq 0 ]; then
+        retryable=false
+        [ -n "$id" ] || next="fleet-run run 'SCRIPT' --key $key"
     fi
-    case "$code" in 2??) ;; *) cat "$output" >&2; tr -d '\r' < "$tmp/headers" | sed -n '/^[Rr]etry-[Aa]fter:/p' >&2; fail "HTTP $code" ;; esac
+    fail "$1" "$2" "$3" "$next" "$retryable"
 }
-field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
+request() {
+    local method=$1 path=$2 output=$3 meta code bytes detail after rc=0
+    shift 3
+    meta=$(curl --silent --show-error --connect-timeout 5 --max-time 40 -D "$tmp/headers" -o "$output" \
+        -w '%{http_code} %{size_request}' -X "$method" "$host$path" "$@" 2>"$tmp/curl") || rc=$?
+    code=${meta%% *}; bytes=${meta##* }
+    [ "$method" = GET ] || [ "$bytes" = 0 ] || sent=true
+    if [ "$rc" -ne 0 ]; then
+        detail=$(sed -n '1s/^curl: ([0-9]*) //p' "$tmp/curl")
+        case "$rc" in
+            3) next='fleet-run health --host http://NODE:9494'
+               fail_request 3 invalid_config "invalid gateway URL: $host" false ;;
+            28) [ "$bytes" = 0 ] || fail_request 8 request_timeout "gateway did not respond in time: $detail" true ;;
+            60) fail_request 6 transport "$detail" false ;;
+        esac
+        fail_request 6 transport "gateway unreachable: $detail" true
+    fi
+    case "$code" in 2??) return ;; esac
+    # These responses mean the gateway refused the write.
+    case "$method:$code" in GET:*) ;; *:4??|*:503) sent=false ;; esac
+    detail=$(python3 -c 'import json,sys
+d = json.load(open(sys.argv[1]))
+print(d.get("error", ""), *(k + "=false" for k, v in d.items() if v is False))' "$output" 2>/dev/null) || detail=
+    after=$(tr -d '\r' < "$tmp/headers" | sed -n 's/^[Rr]etry-[Aa]fter: *//p')
+    detail="HTTP $code${after:+ (retry after ${after}s)} $detail"
+    case "$code:$path" in
+        400:*|413:*) next="fleet-run help $verb"; fail_request 2 rejected "$detail" false ;;
+        401:*|403:*) fail_request 3 auth "$detail" false ;;
+        404:/jobs/*) next="fleet-run help $verb"; fail_request 3 not_found "$detail" false ;;
+        429:*|5??:*) fail_request 6 unavailable "$detail" true ;;
+        *) fail_request 6 http_error "$detail" false ;;
+    esac
+}
+bad_response() { fail 6 bad_response 'unexpected response; is this a fleet gateway?' "$next"; }
+field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2" 2>/dev/null || bad_response; }
+emit() {
+    python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), separators=(",", ":")))' \
+        "$1" > "$tmp/out" 2>/dev/null || bad_response
+    cat "$tmp/out"
+}
+
 case "$verb" in
-    health|whoami) request GET "/$verb" "$tmp/body"; cat "$tmp/body"; echo; exit 0 ;;
-    log) request GET "/jobs/$arg/log" "$tmp/body"; cat "$tmp/body"; exit 0 ;;
-    cancel) request DELETE "/jobs/$arg" "$tmp/body"; cat "$tmp/body"; echo; exit 0 ;;
-    status) request GET "/jobs/$arg" "$tmp/body"; cat "$tmp/body"; echo
+    health|whoami) request GET "/$verb" "$tmp/body"; emit "$tmp/body"; exit 0 ;;
+    log) request GET "/jobs/$arg/log" "$tmp/body"
+        if [ "$json" -eq 0 ]; then cat "$tmp/body"; exit 0; fi
+        truncated=0
+        if grep -qi '^x-log-truncated: true' "$tmp/headers"; then truncated=1; fi
+        python3 -c 'import json,sys
+log = open(sys.argv[1], "rb").read().decode("utf-8", "replace")
+print(json.dumps(dict(job_id=sys.argv[2], truncated=sys.argv[3] == "1", log=log), separators=(",", ":")))' \
+            "$tmp/body" "$arg" "$truncated"
+        exit 0 ;;
+    cancel) request DELETE "/jobs/$arg" "$tmp/body"; emit "$tmp/body"; exit 0 ;;
+    status) request GET "/jobs/$arg" "$tmp/body"
         state=$(field "$tmp/body" state)
-        case "$state" in failed|timed_out|cancelled) exit 1 ;; *) exit 0 ;; esac ;;
-    run)
-        if ! python3 -c 'import json,sys,uuid; print(json.dumps(dict(script=sys.argv[1],timeout_seconds=int(sys.argv[2]),idempotency_key=str(uuid.uuid4()))))' "$arg" "$timeout" > "$tmp/request"; then usage; fi
-        request POST /jobs "$tmp/body" -H 'Content-Type: application/json' --data-binary "@$tmp/request"
-        id=$(field "$tmp/body" job_id)
-        case "$id" in ''|*[!a-f0-9]*) fail 'invalid job id from server' ;; esac
-        [ "${#id}" -eq 32 ] || fail 'invalid job id from server'
-        if [ "$wait_job" -eq 0 ]; then
-            if [ "$json" -eq 1 ]; then cat "$tmp/body"; echo; else echo "$id"; fi
-            exit 0
-        fi ;;
+        emit "$tmp/body"
+        case "$state" in failed|cancelled) exit 1 ;; timed_out) exit 8 ;; *) exit 0 ;; esac ;;
 esac
+
+[ -n "$key" ] || key=$(python3 -c 'import uuid; print(uuid.uuid4())')
+python3 -c 'import json,sys; print(json.dumps(dict(script=sys.argv[1],timeout_seconds=int(sys.argv[2]),idempotency_key=sys.argv[3])))' \
+    "$arg" "$timeout" "$key" > "$tmp/request"
+request POST /jobs "$tmp/body" -H 'Content-Type: application/json' --data-binary "@$tmp/request"
+job_id=$(field "$tmp/body" job_id)
+case "$job_id" in *[!a-f0-9]*) bad_response ;; esac
+[ "${#job_id}" -eq 32 ] || bad_response
+id=$job_id; next="fleet-run status $id"
+if [ "$wait_job" -eq 0 ]; then
+    if [ "$json" -eq 1 ]; then emit "$tmp/body"; else echo "$id"; fi
+    exit 0
+fi
 while :; do
     request GET "/jobs/$id" "$tmp/status"
     state=$(field "$tmp/status" state)
@@ -60,26 +259,29 @@ while :; do
 done
 request GET "/jobs/$id/log" "$tmp/log"
 tail -n 30 "$tmp/log" >&2
-echo "exit_code=$(field "$tmp/status" exit_code)" >&2
-if python3 -c 'import json,sys; sys.exit("work.tar.gz" not in json.load(open(sys.argv[1]))["artifacts"])' "$tmp/status"; then
+exit_code=$(field "$tmp/status" exit_code)
+echo "exit_code=$exit_code" >&2
+if python3 -c 'import json,sys; sys.exit("work.tar.gz" not in json.load(open(sys.argv[1]))["artifacts"])' "$tmp/status" 2>/dev/null; then
     request GET "/jobs/$id/artifacts/work.tar.gz" "$tmp/work.tar.gz"
-    python3 -c 'import sys; assert open(sys.argv[1],"rb").read(2)==b"\x1f\x8b", "not gzip"' "$tmp/work.tar.gz" || fail 'invalid gzip archive'
-    tar -tzf "$tmp/work.tar.gz" > /dev/null || fail 'invalid tar archive'
-    # Validate paths AND member types before BSD/GNU tar extraction.
-    python3 - "$tmp/work.tar.gz" <<'PY' || exit 2
+    refused=0
+    # Validate the archive, paths AND member types before BSD/GNU tar extraction.
+    python3 - "$tmp/work.tar.gz" > "$tmp/reason" 2>/dev/null <<'PY' || refused=1
 import pathlib, sys, tarfile
 with tarfile.open(sys.argv[1], 'r:gz') as archive:
     for item in archive:
         path = pathlib.PurePosixPath(item.name)
         if path.is_absolute() or '..' in path.parts or not item.isfile():
-            sys.exit('fleet-run: unsafe tar member: ' + item.name)
+            print('unsafe tar member: ' + ascii(item.name))
+            sys.exit(1)
 PY
+    reason=$(cat "$tmp/reason")
+    [ "$refused" -eq 0 ] || fail 4 artifact_refused "${reason:-invalid artifact archive}" "$next"
     destination="./fleet-run-artifacts-$id"
-    mkdir "$destination" || fail 'artifact directory already exists; refusing overwrite'
-    tar -xzf "$tmp/work.tar.gz" -C "$destination" || fail 'extraction failed'
+    mkdir "$destination" 2>/dev/null || fail 4 artifact_refused "cannot create $destination (already exists?)" "$next"
+    tar -xzf "$tmp/work.tar.gz" -C "$destination" 2>/dev/null || fail 4 artifact_refused 'artifact extraction failed' "$next"
     echo "artifacts: $destination" >&2
 else
     echo "fleet-run: note: no artifacts published (put script outputs in /work/work/)" >&2
 fi
-if [ "$json" -eq 1 ]; then cat "$tmp/status"; echo; fi
-[ "$state" = succeeded ] || exit 1
+if [ "$json" -eq 1 ]; then emit "$tmp/status"; fi
+case "$state" in succeeded) exit 0 ;; timed_out) exit 8 ;; *) exit 1 ;; esac

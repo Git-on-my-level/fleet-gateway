@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""CLI contract tests for client/fleet-run against a stub gateway (no Docker)."""
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tarfile
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+CLIENT = str(Path(__file__).resolve().parents[1] / 'client/fleet-run')
+JID = '0123456789abcdef' * 2
+COMMANDS = ('run', 'status', 'log', 'cancel', 'health', 'whoami')
+
+
+def archive(name):
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode='w:gz') as tar:
+        item = tarfile.TarInfo(name)
+        item.size = 2
+        tar.addfile(item, io.BytesIO(b'hi'))
+    return out.getvalue()
+
+
+class Stub(BaseHTTPRequestHandler):
+    def reply(self):
+        body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.server.seen.append((self.command, self.path, body))
+        code, data, headers = self.server.routes.get((self.command, self.path), (404, {'error': 'not_found'}, {}))
+        data = data if isinstance(data, bytes) else json.dumps(data).encode()
+        self.send_response(code)
+        for key, value in {'Content-Length': str(len(data)), **headers}.items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = do_DELETE = reply
+
+    def log_message(self, *_args):
+        pass
+
+
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.server = HTTPServer(('127.0.0.1', 0), Stub)
+        self.server.routes, self.server.seen = {}, []
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'all_proxy')}
+        self.env['FLEET_GATEWAY_HOST'] = f'http://127.0.0.1:{self.server.server_port}'
+
+    def route(self, method, path, data, code=200, **headers):
+        self.server.routes[method, path] = (code, data, {k.replace('_', '-'): v for k, v in headers.items()})
+
+    def job(self, state='succeeded', artifacts=(), exit_code=0):
+        self.route('POST', '/jobs', {'job_id': JID}, 202)
+        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': state, 'exit_code': exit_code,
+                                           'artifacts': list(artifacts)})
+        self.route('GET', f'/jobs/{JID}/log', b'log "line"\n')
+
+    def fake_curl(self, script):
+        (self.tmp / 'bin').mkdir()
+        curl = self.tmp / 'bin/curl'
+        curl.write_text('#!/bin/sh\n' + script)
+        curl.chmod(0o755)
+        self.env['PATH'] = f"{self.tmp / 'bin'}:{self.env['PATH']}"
+
+    def cli(self, *args, expected=0):
+        result = subprocess.run(['/bin/bash', CLIENT, *args], env=self.env, cwd=self.tmp,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, expected, (args, result.stdout, result.stderr))
+        return result
+
+    def error(self, *args, expected, code):
+        """Check the text error, then return the parsed --json error."""
+        text = self.cli(*args, expected=expected)
+        self.assertEqual(text.stdout, '')
+        self.assertTrue(text.stderr.splitlines()[-1].startswith('fleet-run: '), text.stderr)
+        result = self.cli('--json', *args, expected=expected)
+        self.assertEqual(result.stdout, '')
+        for line in (text.stderr.splitlines()[-1], result.stderr.splitlines()[-1]):
+            self.assertLess(len(line.encode()), 300)
+        value = json.loads(result.stderr.splitlines()[-1])
+        self.assertEqual(set(value), {'code', 'message', 'retryable', 'write_sent', 'next'})
+        self.assertEqual(value['code'], code, value)
+        return value
+
+    def test_help(self):
+        # An empty PATH apart from cat proves help needs neither python3 nor curl.
+        (self.tmp / 'only').mkdir()
+        (self.tmp / 'only/cat').symlink_to('/bin/cat')
+        self.env['PATH'] = str(self.tmp / 'only')
+        del self.env['FLEET_GATEWAY_HOST']
+        root = self.cli('--help').stdout
+        self.assertIn('Usage: fleet-run COMMAND', root)
+        self.assertLessEqual(len(root.encode()), 2048)
+        for args in ((), ('-h',), ('help',), ('--json', '--help'), ('help', '--json')):
+            result = self.cli(*args)
+            self.assertEqual((result.stdout, result.stderr), (root, ''))
+        for command in COMMANDS:
+            leaf = self.cli(command, '--help')
+            self.assertTrue(leaf.stdout.startswith(f'Usage: fleet-run {command}'))
+            self.assertLessEqual(len(leaf.stdout.encode()), 1536)
+            self.assertEqual(leaf.stderr, '')
+            for args in ((command, '-h'), ('help', command), ('--help', command), (command, 'x', '--help')):
+                self.assertEqual(self.cli(*args).stdout, leaf.stdout)
+        self.assertEqual(self.server.seen, [])
+
+    def test_usage(self):
+        for args, token in (
+                (('bogus',), 'bogus'), (('bogus', '--help'), 'bogus'), (('help', 'bogus'), 'bogus'),
+                (('--bogus',), '--bogus'), (('run', 'true', '--bogus'), '--bogus'),
+                (('status', JID, '--bogus'), '--bogus'), (('health', '-x'), '-x'),
+                (('run',), 'script'), (('status',), 'job ID'), (('cancel',), 'job ID'),
+                (('status', '../health'), '../health'), (('health', 'extra'), 'extra'),
+                (('run', 'echo', 'hi'), 'hi'), (('status', JID, '--timeout', '5'), '--timeout'),
+                (('run', 'true', '--timeout'), '--timeout'), (('run', 'true', '--timeout', '1x'), '--timeout'),
+                (('run', 'true', '--timeout', '0'), '--timeout'), (('run', 'true', '--timeout', '3601'), '--timeout'),
+                (('health', '--output', 'xml'), 'xml'), (('\\"\n\u00e9' * 200,), 'unknown command')):
+            with self.subTest(args=args):
+                value = self.error(*args, expected=2, code='usage')
+                self.assertIn(token, value['message'])
+                self.assertFalse(value['retryable'] or value['write_sent'])
+                self.cli(*value['next'].split()[1:])
+        self.assertEqual(self.server.seen, [])
+
+    def test_config(self):
+        self.error('health', '--host', 'http://[bad', expected=3, code='invalid_config')
+        del self.env['FLEET_GATEWAY_HOST']
+        self.error('health', expected=3, code='missing_config')
+
+    def test_http_errors(self):
+        self.error('status', JID, expected=3, code='not_found')
+        self.route('GET', '/whoami', {'error': 'denied'}, 403)
+        self.error('whoami', expected=3, code='auth')
+        self.route('GET', '/health', {'ok': False, 'docker_ok': False}, 503)
+        value = self.error('health', expected=6, code='unavailable')
+        self.assertIn('docker_ok=false', value['message'])
+        self.assertTrue(value['retryable'])
+        self.route('GET', '/health', b'<html>')
+        self.error('health', expected=6, code='bad_response')
+        self.route('POST', '/jobs', {'error': 'queue_full'}, 429, Retry_After='5')
+        value = self.error('run', 'true', expected=6, code='unavailable')
+        self.assertIn('retry after 5s', value['message'])
+        self.assertTrue(value['retryable'] and not value['write_sent'])
+        self.route('POST', '/jobs', {'error': 'explicit script string required'}, 400)
+        self.error('run', ' ', expected=2, code='rejected')
+
+    def test_transport(self):
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            closed = f'127.0.0.1:{sock.getsockname()[1]}'
+            value = self.error('run', 'true', '--host', closed, expected=6, code='transport')
+        self.assertTrue(value['retryable'] and not value['write_sent'])
+
+    def test_connect_timeout_is_unavailable(self):
+        self.fake_curl('printf "000 0"; echo "curl: (28) Connection timed out" >&2; exit 28\n')
+        self.error('health', expected=6, code='transport')
+
+    def test_response_timeout(self):
+        self.fake_curl('printf "000 99"; echo "curl: (28) Operation timed out" >&2; exit 28\n')
+        value = self.error('health', expected=8, code='request_timeout')
+        self.assertTrue(value['retryable'] and not value['write_sent'])
+        # The job may exist: only a retry with the same key is safe.
+        value = self.error('run', 'true', expected=8, code='request_timeout')
+        self.assertTrue(value['write_sent'] and not value['retryable'])
+        self.assertRegex(value['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
+        value = self.error('run', 'true', '--key', 'mine', expected=8, code='request_timeout')
+        self.assertTrue(value['write_sent'] and value['retryable'])
+
+    def test_lost_after_submit(self):
+        self.route('POST', '/jobs', {'job_id': JID}, 202)
+        self.route('GET', f'/jobs/{JID}', {}, 500)
+        value = self.error('run', 'true', expected=6, code='unavailable')
+        self.assertEqual(value['next'], 'fleet-run status ' + JID)
+        self.assertTrue(value['write_sent'] and not value['retryable'])
+
+    def test_job_exit_codes(self):
+        for state, expected in (('succeeded', 0), ('failed', 1), ('cancelled', 1), ('timed_out', 8)):
+            self.job(state)
+            for args in (('status', JID), ('run', 'true', '--json')):
+                with self.subTest(state=state, args=args):
+                    self.assertEqual(json.loads(self.cli(*args, expected=expected).stdout)['state'], state)
+        self.job('running')
+        self.cli('status', JID)
+
+    def test_json_any_position(self):
+        self.job()
+        self.route('GET', '/health', {'ok': True})
+        self.route('GET', '/whoami', {'caller_ip': 'x'})
+        self.route('DELETE', f'/jobs/{JID}', {'job_id': JID, 'state': 'cancelled'})
+        for args in (('run', 'true'), ('run', 'true', '--no-wait'), ('status', JID), ('log', JID),
+                     ('cancel', JID), ('health',), ('whoami',)):
+            for flag in (('--json',), ('--output', 'json')):
+                for at in range(len(args) + 1):
+                    out = self.cli(*args[:at], *flag, *args[at:]).stdout
+                    self.assertEqual(out, json.dumps(json.loads(out), separators=(',', ':')) + '\n')
+        self.assertEqual(self.cli('log', JID).stdout, 'log "line"\n')
+        self.assertEqual(json.loads(self.cli('log', JID, '--json').stdout),
+                         {'job_id': JID, 'truncated': False, 'log': 'log "line"\n'})
+        self.assertEqual(self.cli('run', 'true', '--no-wait').stdout, JID + '\n')
+
+    def test_request_body(self):
+        self.job()
+        self.cli('--timeout', '0060', 'run', '--key', 'k', '--no-wait', '--', '--help "\u00e9"')
+        self.assertEqual(json.loads(self.server.seen[-1][2]),
+                         {'script': '--help "\u00e9"', 'timeout_seconds': 60, 'idempotency_key': 'k'})
+
+    def test_artifacts(self):
+        self.job(artifacts=['work.tar.gz'])
+        path = f'/jobs/{JID}/artifacts/work.tar.gz'
+        for data, message in ((archive('../evil'), 'unsafe tar member'), (b'junk', 'invalid artifact')):
+            self.route('GET', path, data)
+            self.assertIn(message, self.error('run', 'true', expected=4, code='artifact_refused')['message'])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        self.route('GET', path, archive('hi.txt'))
+        self.cli('run', 'true')
+        self.assertEqual((self.tmp / f'fleet-run-artifacts-{JID}/hi.txt').read_text(), 'hi')
+        self.assertIn('already exists', self.error('run', 'true', expected=4, code='artifact_refused')['message'])
+
+
+if __name__ == '__main__':
+    unittest.main()
