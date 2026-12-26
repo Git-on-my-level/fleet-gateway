@@ -47,6 +47,10 @@ def command(args, timeout=15):
         return subprocess.CompletedProcess(args, 127, b'', str(exc).encode())
 
 
+class PostReplaceSyncError(OSError):
+    """Raised when atomic() replaced the target file but syncing the parent directory failed."""
+
+
 def atomic(path, value):
     tmp = path.with_suffix('.tmp')
     try:
@@ -61,11 +65,14 @@ def atomic(path, value):
         except OSError:
             pass
         raise
-    fd = os.open(path.parent, os.O_RDONLY)
     try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise PostReplaceSyncError(exc.errno, exc.strerror or str(exc)) from exc
 
 
 def _rmtree(path):
@@ -265,7 +272,14 @@ def finish(job, state, reason=None):
         updated['reason'] = {'code': reason}
     else:
         updated.pop('reason', None)
-    save(updated)
+    try:
+        save(updated)
+    except PostReplaceSyncError:
+        job.clear()
+        job.update(updated)
+        audit('finished', job)
+        CV.notify_all()
+        raise
     job.clear()
     job.update(updated)
     audit('finished', job)
@@ -405,9 +419,15 @@ def worker():
                     return
                 jid = QUEUE.popleft()
                 job = JOBS[jid]
+                if job['state'] != 'queued':
+                    continue
                 ACTIVE = jid
                 updated = {**job, 'state': 'running', 'started_at': time.time()}
-                save(updated)
+                try:
+                    save(updated)
+                except PostReplaceSyncError:
+                    job.update(updated)
+                    raise
                 job.update(updated)
             execute(job)
         except Exception as exc:
@@ -653,11 +673,25 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 try:
                     if job['state'] == 'queued':
-                        finish(job, 'cancelled', 'cancelled')
-                        QUEUE.remove(job['job_id'])
+                        try:
+                            finish(job, 'cancelled', 'cancelled')
+                        except PostReplaceSyncError:
+                            try:
+                                QUEUE.remove(job['job_id'])
+                            except ValueError:
+                                pass
+                            raise
+                        try:
+                            QUEUE.remove(job['job_id'])
+                        except ValueError:
+                            pass
                         resp = (200, {'job_id': job['job_id'], 'state': job['state']})
                     elif job['state'] == 'running':
-                        save({**job, 'cancel_requested': True})
+                        try:
+                            save({**job, 'cancel_requested': True})
+                        except PostReplaceSyncError:
+                            job['cancel_requested'] = True
+                            raise
                         job['cancel_requested'] = True
                         # The worker owns create/start/kill sequencing; avoid a create-vs-kill race.
                         done = CV.wait_for(lambda: job['state'] != 'running', timeout=25)

@@ -937,6 +937,38 @@ class GatewayHttpTest(GatewayTestBase):
         self.assertEqual(json.loads(body)['error'], 'storage_error')
         self.assertFalse(running.get('cancel_requested', False))
 
+    def test_delete_post_replace_dir_fsync_error_reconciles_state_and_queue(self):
+        status, data, _ = self.req('POST', '/jobs', {'script': 'echo queued'})
+        self.assertEqual(status, 202)
+        jid = json.loads(data)['job_id']
+        real_fsync = os.fsync
+        calls = {'n': 0}
+
+        def fail_dir_fsync(fd):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                raise OSError(5, 'dir fsync eio')
+            return real_fsync(fd)
+
+        with mock.patch.object(fg.os, 'fsync', side_effect=fail_dir_fsync):
+            status, body, _ = self.req('DELETE', f'/jobs/{jid}')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)['error'], 'storage_error')
+        persisted = json.loads((fg.folder(fg.JOBS[jid]) / 'job.json').read_text(encoding='utf-8'))
+        self.assertEqual(persisted['state'], 'cancelled')
+        self.assertEqual(fg.JOBS[jid]['state'], 'cancelled')
+        self.assertNotIn(jid, fg.QUEUE)
+
+        running = self.make_job('9' * 32, state='running')
+        calls['n'] = 0
+        with mock.patch.object(fg.os, 'fsync', side_effect=fail_dir_fsync):
+            status, body, _ = self.req('DELETE', f'/jobs/{running["job_id"]}')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)['error'], 'storage_error')
+        persisted_run = json.loads((fg.folder(running) / 'job.json').read_text(encoding='utf-8'))
+        self.assertTrue(persisted_run.get('cancel_requested'))
+        self.assertTrue(running.get('cancel_requested'))
+
 
 if __name__ == '__main__':
     unittest.main()
