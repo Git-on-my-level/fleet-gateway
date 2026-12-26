@@ -6,7 +6,7 @@ trap 'rm -f "$out"' EXIT
 if [ "$(uname -s)" = Linux ] && [ -f /etc/os-release ]; then
     # shellcheck disable=SC1091
     . /etc/os-release
-    if [ "$ID" = ubuntu ] && [ "$VERSION_ID" = 24.04 ]; then
+    if [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 24.04 ]; then
         echo 'SKIP: refusal test requires a non-Ubuntu-24.04 host'; exit 0
     fi
 fi

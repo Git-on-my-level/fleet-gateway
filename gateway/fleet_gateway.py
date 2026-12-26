@@ -81,11 +81,12 @@ def _rmtree(path):
     except FileNotFoundError:
         return
     except OSError:
-        for parent, dirs, _files in os.walk(path, followlinks=False):
+        if not os.path.islink(path):
             try:
-                os.chmod(parent, 0o700)
+                os.chmod(path, 0o700)
             except OSError:
                 pass
+        for parent, dirs, _files in os.walk(path, followlinks=False):
             for name in dirs:
                 child = os.path.join(parent, name)
                 if not os.path.islink(child):
@@ -272,18 +273,19 @@ def finish(job, state, reason=None):
         updated['reason'] = {'code': reason}
     else:
         updated.pop('reason', None)
+    replaced = False
     try:
         save(updated)
+        replaced = True
     except PostReplaceSyncError:
-        job.clear()
-        job.update(updated)
-        audit('finished', job)
-        CV.notify_all()
+        replaced = True
         raise
-    job.clear()
-    job.update(updated)
-    audit('finished', job)
-    CV.notify_all()
+    finally:
+        if replaced:
+            job.clear()
+            job.update(updated)
+            audit('finished', job)
+            CV.notify_all()
 
 
 def execute(job):
@@ -381,6 +383,8 @@ def execute(job):
                     try:
                         save(updated)
                         job['reason'] = updated['reason']
+                    except PostReplaceSyncError:
+                        job['reason'] = updated['reason']
                     except OSError:
                         pass
             time.sleep(2)
@@ -418,8 +422,8 @@ def worker():
                 if STOP.is_set():
                     return
                 jid = QUEUE.popleft()
-                job = JOBS[jid]
-                if job['state'] != 'queued':
+                job = JOBS.get(jid)
+                if not job or job['state'] != 'queued':
                     continue
                 ACTIVE = jid
                 updated = {**job, 'state': 'running', 'started_at': time.time()}
@@ -521,15 +525,22 @@ class Handler(BaseHTTPRequestHandler):
                 key.encode('utf-8')
         except (ValueError, OSError, RecursionError) as exc:
             return self.send(400, {'error': str(exc)})
-        identity = whois(self.client_address[0])
         if key:
             with CV:
                 existing = KEYS[key]['job_id'] if key in KEYS and KEYS[key]['expires_at'] > time.time() else None
+                stopping = STOP.is_set()
             if existing:
                 return self.send(202, {'job_id': existing})
+            if stopping:
+                return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
+        elif STOP.is_set():
+            return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
         status = health()
         if not status['ok']:
+            if STOP.is_set():
+                return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
             return self.send(503, {'error': 'worker_unavailable', **status}, {'Retry-After': '5'})
+        identity = whois(self.client_address[0])
         err = None
         with CV:
             if key and key in KEYS and KEYS[key]['expires_at'] > time.time():
@@ -675,16 +686,12 @@ class Handler(BaseHTTPRequestHandler):
                     if job['state'] == 'queued':
                         try:
                             finish(job, 'cancelled', 'cancelled')
-                        except PostReplaceSyncError:
-                            try:
-                                QUEUE.remove(job['job_id'])
-                            except ValueError:
-                                pass
-                            raise
-                        try:
-                            QUEUE.remove(job['job_id'])
-                        except ValueError:
-                            pass
+                        finally:
+                            if job['state'] != 'queued':
+                                try:
+                                    QUEUE.remove(job['job_id'])
+                                except ValueError:
+                                    pass
                         resp = (200, {'job_id': job['job_id'], 'state': job['state']})
                     elif job['state'] == 'running':
                         try:

@@ -84,7 +84,7 @@ HELP
 
 json=0; sent=false
 # Reduce text to a bounded, printable ASCII string that is safe inside JSON.
-clean() { printf '%s' "$1" | LC_ALL=C tr -c ' -~' '?' | tr '"\\' "'/" | cut -c "1-$2"; }
+clean() { printf '%s' "$1" | LC_ALL=C tr -c ' -~' '?' | tr '\\"' "/'" | cut -c "1-$2"; }
 # fail EXIT CODE MESSAGE NEXT [RETRYABLE]: one stderr line, at most 300 bytes.
 fail() {
     local message next
@@ -181,7 +181,7 @@ fail_request() {
     fail "$1" "$2" "$3" "$next" "$retryable"
 }
 request() {
-    local method=$1 path=$2 output=$3 meta code bytes detail after rc=0
+    local method=$1 path=$2 output=$3 meta code bytes detail rc=0
     shift 3
     rm -f "$tmp/headers" "$tmp/curl" "$output"
     meta=$(curl --silent --show-error --connect-timeout 5 --max-time 40 -D "$tmp/headers" -o "$output" \
@@ -204,15 +204,24 @@ request() {
     case "$code" in 2??) return ;; esac
     # These responses mean the gateway refused the write.
     case "$method:$code" in GET:*) ;; *:4??|*:503) sent=false ;; esac
-    detail=$(python3 -c 'import json,sys
-with open(sys.argv[1]) as f:
-    d = json.load(f)
-print(d.get("error", ""), *(k + "=false" for k, v in d.items() if v is False))' "$output" 2>/dev/null) || detail=
-    after=
-    if [ -f "$tmp/headers" ]; then
-        after=$(tr -d '\r' < "$tmp/headers" | sed -n 's/^[Rr]etry-[Aa]fter: *//p' | sed -n '1p')
-    fi
-    detail="HTTP $code${after:+ (retry after ${after}s)} $detail"
+    detail=$(python3 -c 'import json,os,sys
+body = ""
+try:
+    with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+        d = json.load(f)
+    if isinstance(d, dict):
+        body = " ".join(p for p in (["" if d.get("error") is None else str(d["error"])] + [k + "=false" for k, v in d.items() if v is False]) if p)
+except (OSError, ValueError):
+    pass
+after = ""
+if os.path.exists(sys.argv[2]):
+    with open(sys.argv[2], encoding="latin-1") as hf:
+        for line in hf.read().splitlines():
+            if ":" in line and line.split(":", 1)[0].strip().lower() == "retry-after":
+                after = line.split(":", 1)[1].strip()
+                break
+print((" (retry after " + after + "s)" if after else "") + (" " + body if body else ""))' "$output" "$tmp/headers" 2>/dev/null) || detail=
+    detail="HTTP $code$detail"
     case "$code:$path" in
         400:*|413:*) next="fleet-run help $verb"; fail_request 2 rejected "$detail" false ;;
         401:*|403:*) fail_request 3 auth "$detail" false ;;
@@ -263,7 +272,7 @@ esac
 [ -n "$key" ] || key=$(python3 -c 'import uuid; print(uuid.uuid4())')
 python3 -c 'import json,sys; print(json.dumps(dict(script=sys.argv[1],timeout_seconds=int(sys.argv[2]),idempotency_key=sys.argv[3])))' \
     "$arg" "$timeout" "$key" > "$tmp/request"
-request POST /jobs "$tmp/body" -H 'Content-Type: application/json' --data-binary "@$tmp/request"
+request POST /jobs "$tmp/body" -H 'Content-Type: application/json' -H 'Expect:' --data-binary "@$tmp/request"
 job_id=$(field "$tmp/body" job_id)
 case "$job_id" in *[!0123456789abcdef]*) bad_response ;; esac
 [ "${#job_id}" -eq 32 ] || bad_response

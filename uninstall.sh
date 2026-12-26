@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 purge=0
-case "${1:-}" in --purge) purge=1 ;; '') ;; *) echo 'Usage: uninstall.sh [--purge]' >&2; exit 2 ;; esac
-[ "$(uname -s)" = Linux ] && [ "$(id -u)" -eq 0 ] || { echo 'Run with sudo on the Linux gateway host.' >&2; exit 1; }
+if [ "$#" -eq 1 ] && [ "$1" = --purge ]; then
+    purge=1
+elif [ "$#" -ne 0 ]; then
+    echo 'Usage: uninstall.sh [--purge]' >&2
+    exit 2
+fi
+if [ "$(uname -s)" != Linux ] || [ "$(id -u)" -ne 0 ]; then
+    echo 'Run with sudo on the Linux gateway host.' >&2
+    exit 1
+fi
 root=/var/lib/fleet-gateway
 log=/var/log/fleet-gateway/runs.jsonl
 if [ -f /etc/fleet-gateway/config.env ]; then
@@ -30,6 +38,8 @@ root = pathlib.Path(sys.argv[1])
 if not root.is_absolute():
     raise SystemExit('refusing non-absolute WORKER_ROOT: ' + sys.argv[1])
 for record in (root / 'jobs').glob('*/job.json'):
+    if record.parent.is_symlink() or record.is_symlink():
+        continue
     try:
         job = json.loads(record.read_text(encoding='utf-8'))
     except (OSError, ValueError):

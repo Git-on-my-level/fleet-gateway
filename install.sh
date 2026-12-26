@@ -4,7 +4,11 @@ base=$(cd "$(dirname "$0")" && pwd)
 bind=; install_docker=0; lockdown=0; preflight=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --bind) [ "$#" -ge 2 ] || exit 2; bind=$2; shift 2 ;;
+        --bind)
+            case "${2:-}" in
+                ''|-*) echo 'Option --bind requires an IPv4 address' >&2; exit 2 ;;
+            esac
+            bind=$2; shift 2 ;;
         --install-docker) install_docker=1; shift ;;
         --egress-lockdown) lockdown=1; shift ;;
         --preflight) preflight=1; shift ;;
@@ -16,10 +20,14 @@ refuse() { echo "Preflight refused: $*. No installation files changed." >&2; ech
 [ -r /etc/os-release ] || refuse 'missing /etc/os-release'
 # shellcheck disable=SC1091
 . /etc/os-release
-[ "$ID" = ubuntu ] && [ "$VERSION_ID" = 24.04 ] || refuse 'Ubuntu 24.04 is required'
+if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID:-}" != 24.04 ]; then
+    refuse 'Ubuntu 24.04 is required'
+fi
 case "$(uname -m)" in x86_64|aarch64) ;; *) refuse 'unsupported architecture' ;; esac
 [ "$(id -u)" -eq 0 ] || refuse 'run with sudo'
-command -v systemctl >/dev/null && [ -d /run/systemd/system ] || refuse 'systemd is required'
+if ! command -v systemctl >/dev/null || [ ! -d /run/systemd/system ]; then
+    refuse 'systemd is required'
+fi
 command -v python3 >/dev/null || refuse 'python3 is required'
 free=$(df -Pk /var | awk 'NR==2 {print $4}')
 [ "$free" -ge 2097152 ] || refuse 'less than 2 GiB free'
@@ -41,7 +49,7 @@ trap 'rm -f "$candidate"' EXIT
 if [ -f "$config" ]; then cp "$config" "$candidate"; else cp "$base/config.env.example" "$candidate"; fi
 python3 - "$candidate" "$bind" <<'PY'
 import ipaddress, pathlib, sys
-p = pathlib.Path(sys.argv[1]); text = p.read_text()
+p = pathlib.Path(sys.argv[1]); text = p.read_text(encoding='utf-8')
 if sys.argv[2]:
     lines = text.splitlines()
     if any(line.startswith('FLEET_GATEWAY_BIND_HOST=') for line in lines):
@@ -60,7 +68,9 @@ for key, low, high in [('FLEET_GATEWAY_PORT',1,65535),('FLEET_GATEWAY_QUEUE_CAPA
     if not low <= int(values[key]) <= high: raise SystemExit('invalid ' + key)
 for key in ('WORKER_ROOT', 'FLEET_GATEWAY_AUDIT'):
     if not pathlib.Path(values[key]).is_absolute(): raise SystemExit(key + ' must be absolute')
-p.write_text(text)
+if '"' in values['FLEET_GATEWAY_AUDIT']:
+    raise SystemExit('FLEET_GATEWAY_AUDIT must not contain quotes')
+p.write_text(text, encoding='utf-8')
 PY
 if [ "$preflight" -eq 1 ]; then echo 'Preflight passed. Plan: build image, install gateway/unit/config/logrotate, enable service.'; exit 0; fi
 if [ "$need_docker" -eq 1 ]; then
@@ -81,15 +91,23 @@ install -d /etc/docker
 python3 - <<'PY'
 import json, os, pathlib
 p = pathlib.Path('/etc/docker/daemon.json')
-data = json.loads(p.read_text()) if p.exists() else {}
+raw = p.read_text(encoding='utf-8').strip() if p.exists() else ''
+data = json.loads(raw) if raw else {}
+before = json.dumps(data, sort_keys=True)
 if data.get('log-driver', 'json-file') == 'json-file':
     data.setdefault('log-driver', 'json-file')
     opts = data.setdefault('log-opts', {})
     opts.setdefault('max-size', '10m')
     opts.setdefault('max-file', '3')
-    tmp = p.with_suffix('.json.fleet-gateway.tmp')
-    tmp.write_text(json.dumps(data, indent=2) + '\n'); os.replace(tmp,p)
-    print('Added daemon log defaults; effective after the next operator-scheduled Docker restart.')
+    if json.dumps(data, sort_keys=True) != before:
+        tmp = p.with_suffix('.json.fleet-gateway.tmp')
+        try:
+            tmp.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+            os.replace(tmp, p)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        print('Added daemon log defaults; effective after the next operator-scheduled Docker restart.')
 PY
 audit_path=$(sed -n 's/^FLEET_GATEWAY_AUDIT=//p' "$config")
 cat > /etc/logrotate.d/fleet-gateway <<EOF
@@ -103,7 +121,10 @@ cat > /etc/logrotate.d/fleet-gateway <<EOF
 }
 EOF
 if [ "$lockdown" -eq 1 ]; then
-    command -v nft >/dev/null || apt-get install -y nftables
+    if ! command -v nft >/dev/null; then
+        apt-get update
+        apt-get install -y nftables
+    fi
     install -m 644 "$base/systemd/fleet-gateway-egress.nft" /etc/fleet-gateway/egress.nft
     install -m 644 "$base/systemd/fleet-gateway-egress.service" /etc/systemd/system/fleet-gateway-egress.service
     systemctl daemon-reload
