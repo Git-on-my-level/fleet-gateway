@@ -184,6 +184,7 @@ choose a free localhost port, use temporary state, and remove their own containe
 python3 -m py_compile gateway/fleet_gateway.py tests/*.py
 for file in install.sh uninstall.sh client/fleet-run tests/*.sh; do bash -n "$file"; done
 python3 tests/client_test.py  # no Docker needed
+python3 tests/gateway_test.py  # no Docker needed
 tests/smoke.sh
 tests/timeout-test.sh
 tests/installer-dryrun.sh

@@ -130,7 +130,7 @@ try:
         conn.endheaders()
         assert conn.getresponse().status == 413
         conn.close()
-        jid = submit('echo hello-from-fleet > work/hi.txt\necho log-from-fleet\nln -s /etc/passwd work/leak\nmkfifo work/pipe\nmkdir work/nested\necho nested > work/nested/file', key='dedupe-test')
+        jid = submit('echo hello-from-fleet > work/hi.txt\necho log-from-fleet\nln -s /etc/passwd work/leak\nmkfifo work/pipe\nmkdir work/nested\necho nested > work/nested/file\nmkdir locked\necho locked > locked/f\nchmod 000 locked/f locked', key='dedupe-test')
         duplicate = submit('echo should-not-run', key='dedupe-test')
         assert duplicate == jid
         job = wait(jid)
@@ -259,6 +259,10 @@ finally:
         try:
             shutil.rmtree(TMP)
         except PermissionError:
-            subprocess.run(['docker', 'run', '--rm', '-v', f'{TMP / "data/jobs"}:/jobs', 'fleet-gateway-worker:1',
-                            'bash', '-c', 'shopt -s dotglob nullglob; rm -rf /jobs/*/scratch/*'], capture_output=True)
+            jobs = TMP / 'data' / 'jobs'
+            if not jobs.exists():
+                raise
+            subprocess.run(['docker', 'run', '--rm', '--user', '0:0', '-v', f'{jobs}:/jobs', 'fleet-gateway-worker:1',
+                            'bash', '-c', 'shopt -s dotglob nullglob; rm -rf /jobs/*/scratch/*'],
+                           capture_output=True, check=True, timeout=60)
             shutil.rmtree(TMP)
