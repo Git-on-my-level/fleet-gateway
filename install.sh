@@ -5,9 +5,7 @@ bind=; install_docker=0; lockdown=0; preflight=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --bind)
-            case "${2:-}" in
-                ''|-*|*[!0123456789.]*) echo 'Option --bind requires an IPv4 address' >&2; exit 2 ;;
-            esac
+            case "${2:-}" in ''|-*|*[!0123456789.]*) echo 'Option --bind requires an IPv4 address' >&2; exit 2 ;; esac
             bind=$2; shift 2 ;;
         --install-docker) install_docker=1; shift ;;
         --egress-lockdown) lockdown=1; shift ;;
@@ -20,14 +18,10 @@ refuse() { echo "Preflight refused: $*. No installation files changed." >&2; ech
 [ -r /etc/os-release ] || refuse 'missing /etc/os-release'
 # shellcheck disable=SC1091
 . /etc/os-release
-if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID:-}" != 24.04 ]; then
-    refuse 'Ubuntu 24.04 is required'
-fi
+if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID:-}" != 24.04 ]; then refuse 'Ubuntu 24.04 is required'; fi
 case "$(uname -m)" in x86_64|aarch64) ;; *) refuse 'unsupported architecture' ;; esac
 [ "$(id -u)" -eq 0 ] || refuse 'run with sudo'
-if ! command -v systemctl >/dev/null || [ ! -d /run/systemd/system ]; then
-    refuse 'systemd is required'
-fi
+if ! command -v systemctl >/dev/null || [ ! -d /run/systemd/system ]; then refuse 'systemd is required'; fi
 command -v python3 >/dev/null || refuse 'python3 is required'
 free=$(df -Pk /var | awk 'NR==2 {print $4}')
 [ "$free" -ge 2097152 ] || refuse 'less than 2 GiB free'
@@ -52,11 +46,10 @@ import ipaddress, pathlib, sys
 p = pathlib.Path(sys.argv[1]); lines = p.read_text(encoding='utf-8').splitlines()
 if sys.argv[2]:
     ipaddress.IPv4Address(sys.argv[2])
-    if any(line.startswith('FLEET_GATEWAY_BIND_HOST=') for line in lines):
-        lines = ['FLEET_GATEWAY_BIND_HOST=' + sys.argv[2] if line.startswith('FLEET_GATEWAY_BIND_HOST=') else line for line in lines]
-    else:
-        lines.append('FLEET_GATEWAY_BIND_HOST=' + sys.argv[2])
-text = '\n'.join(lines) + '\n'
+    line_out = 'FLEET_GATEWAY_BIND_HOST=' + sys.argv[2]
+    lines = [line_out if line.startswith('FLEET_GATEWAY_BIND_HOST=') else line for line in lines]
+    if line_out not in lines:
+        lines.append(line_out)
 values = {}
 for line in lines:
     if not line.strip() or line.lstrip().startswith('#'): continue
@@ -68,9 +61,9 @@ for key, low, high in [('FLEET_GATEWAY_PORT',1,65535),('FLEET_GATEWAY_QUEUE_CAPA
     if not low <= int(values[key]) <= high: raise SystemExit('invalid ' + key)
 for key in ('WORKER_ROOT', 'FLEET_GATEWAY_AUDIT'):
     if not pathlib.Path(values[key]).is_absolute(): raise SystemExit(key + ' must be absolute')
-if any(ch in values['FLEET_GATEWAY_AUDIT'] for ch in ('"', '\\', '{', '}', '\n', '\r')) or any(ch.isspace() for ch in values['FLEET_GATEWAY_AUDIT']):
+if any(c in '"\\{}' or c.isspace() for c in values['FLEET_GATEWAY_AUDIT']):
     raise SystemExit('FLEET_GATEWAY_AUDIT must not contain quotes, backslashes, braces, or whitespace')
-p.write_text(text, encoding='utf-8')
+p.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 PY
 if [ "$preflight" -eq 1 ]; then echo 'Preflight passed. Plan: build image, install gateway/unit/config/logrotate, enable service.'; exit 0; fi
 if [ "$need_docker" -eq 1 ]; then
@@ -95,24 +88,18 @@ raw = p.read_text(encoding='utf-8').strip() if p.exists() else ''
 data = json.loads(raw) if raw else {}
 if not isinstance(data, dict):
     raise SystemExit('/etc/docker/daemon.json must be a JSON object')
-before = json.dumps(data, sort_keys=True)
 if data.get('log-driver', 'json-file') == 'json-file':
+    before = json.dumps(data, sort_keys=True)
     data.setdefault('log-driver', 'json-file')
-    opts = data.get('log-opts')
-    if opts is None:
-        opts = data['log-opts'] = {}
-    elif not isinstance(opts, dict):
+    opts = data['log-opts'] = {} if data.get('log-opts') is None else data['log-opts']
+    if not isinstance(opts, dict):
         raise SystemExit('/etc/docker/daemon.json log-opts must be a JSON object')
     opts.setdefault('max-size', '10m')
     opts.setdefault('max-file', '3')
     if json.dumps(data, sort_keys=True) != before:
         tmp = p.with_suffix('.json.fleet-gateway.tmp')
-        try:
-            tmp.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
-            os.replace(tmp, p)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        tmp.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+        os.replace(tmp, p)
         print('Added daemon log defaults; effective after the next operator-scheduled Docker restart.')
 PY
 audit_path=$(sed -n 's/^FLEET_GATEWAY_AUDIT=//p' "$config")

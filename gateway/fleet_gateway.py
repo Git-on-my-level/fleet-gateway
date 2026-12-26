@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tokenless, single-worker disposable shell gateway. Python 3.10+, stdlib only."""
 import collections
+from contextlib import suppress
+import errno
 import gzip
 import hashlib
 import json
@@ -19,8 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 VERSION = '1.0.0'
-RAW_ROOT = Path(os.environ.get('WORKER_ROOT', '/var/lib/fleet-gateway'))
-ROOT = RAW_ROOT.resolve()
+ROOT = Path(os.environ.get('WORKER_ROOT', '/var/lib/fleet-gateway')).resolve()
 AUDIT = Path(os.environ.get('FLEET_GATEWAY_AUDIT', '/var/log/fleet-gateway/runs.jsonl'))
 IMAGE = os.environ.get('FLEET_GATEWAY_IMAGE', 'fleet-gateway-worker:1')
 PORT = int(os.environ.get('FLEET_GATEWAY_PORT', '9494'))
@@ -48,11 +49,7 @@ def command(args, timeout=15):
         return subprocess.CompletedProcess(args, 127, b'', str(exc).encode())
 
 
-class PostReplaceSyncError(OSError):
-    """Raised when atomic() replaced the target file but syncing the parent directory failed."""
-
-
-def atomic(path, value):
+def atomic(path, value, on_replace=None):
     tmp = path.with_suffix('.tmp')
     try:
         with tmp.open('w', encoding='utf-8') as out:
@@ -61,19 +58,19 @@ def atomic(path, value):
             os.fsync(out.fileno())
         os.replace(tmp, path)
     except BaseException:
-        try:
+        with suppress(OSError):
             tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
+    if on_replace:
+        on_replace()
+    fd = os.open(path.parent, os.O_RDONLY)
     try:
-        fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        os.fsync(fd)
     except OSError as exc:
-        raise PostReplaceSyncError(exc.errno, exc.strerror or str(exc)) from exc
+        if exc.errno != errno.EINVAL:
+            raise
+    finally:
+        os.close(fd)
 
 
 def _rmtree(path):
@@ -83,18 +80,14 @@ def _rmtree(path):
         return
     except OSError:
         if not os.path.islink(path):
-            try:
+            with suppress(OSError):
                 os.chmod(path, 0o700)
-            except OSError:
-                pass
-        for parent, dirs, _files in os.walk(path, followlinks=False):
+        for parent, dirs, _ in os.walk(path):
             for name in dirs:
                 child = os.path.join(parent, name)
                 if not os.path.islink(child):
-                    try:
+                    with suppress(OSError):
                         os.chmod(child, 0o700)
-                    except OSError:
-                        pass
         shutil.rmtree(path, ignore_errors=True)
 
 
@@ -102,8 +95,8 @@ def folder(job):
     return ROOT / 'jobs' / job['job_id']
 
 
-def save(job):
-    atomic(folder(job) / 'job.json', job)
+def save(job, on_replace=None):
+    atomic(folder(job) / 'job.json', job, on_replace)
 
 
 def audit(event, job):
@@ -119,8 +112,6 @@ def audit(event, job):
 
 
 def whois(ip):
-    if STOP.is_set():
-        return {'status': 'unavailable'}
     result = command(['tailscale', 'whois', '--json', ip], 3)
     if result.returncode != 0:
         return {'status': 'unavailable'}
@@ -128,11 +119,10 @@ def whois(ip):
         data = json.loads(result.stdout)
         node = data['Node']
         if not isinstance(node, dict):
-            raise TypeError('invalid node')
+            return {'status': 'unavailable'}
         profile = data.get('UserProfile')
-        user = profile.get('LoginName') if isinstance(profile, dict) else None
-        return {'status': 'ok', 'node_name': node.get('Name'),
-                'node_id': node.get('ID'), 'user': user}
+        return {'status': 'ok', 'node_name': node.get('Name'), 'node_id': node.get('ID'),
+                'user': profile.get('LoginName') if isinstance(profile, dict) else None}
     except (ValueError, KeyError, TypeError):
         return {'status': 'unavailable'}
 
@@ -175,11 +165,9 @@ def sweep_orphans():
                       '--format', f'{{{{.Label "{LABEL}"}}}}'])
     if result.returncode:
         return False
-    for jid in dict.fromkeys(line.strip() for line in result.stdout.decode(errors='replace').splitlines()):
+    for jid in dict.fromkeys(s for line in result.stdout.decode(errors='replace').splitlines() if (s := line.strip())):
         if STOP.is_set():
             return False
-        if not jid:
-            continue
         with CV:
             is_active = jid in (active_before, ACTIVE)
         if not is_active and not remove_container(jid):
@@ -201,25 +189,17 @@ class LimitedWriter:
 def publish(job):
     base = folder(job)
     dest = base / 'published'
-    manifest = {}
-    skipped = 0
-    total = 0
+    manifest, skipped, total = {}, 0, 0
     def _raise(exc):
         raise exc
-
     try:
         dest.mkdir()
         work = base / 'scratch' / 'work'
         if not stat.S_ISDIR(work.lstat().st_mode):
             raise OSError('work must remain a real directory, not a symlink')
         for parent, dirs, files in os.walk(work, followlinks=False, onerror=_raise):
-            kept = []
-            for name in dirs:
-                path = Path(parent) / name
-                if name.startswith('.') or path.is_symlink():
-                    skipped += 1
-                else:
-                    kept.append(name)
+            kept = [d for d in dirs if not d.startswith('.') and not (Path(parent) / d).is_symlink()]
+            skipped += len(dirs) - len(kept)
             dirs[:] = kept
             for name in files:
                 source = Path(parent) / name
@@ -227,28 +207,18 @@ def publish(job):
                     skipped += 1
                     continue
                 relative = source.relative_to(work).as_posix()
-                # Archive itself has a reserved public name.
-                if relative == 'work.tar.gz':
+                if relative == 'work.tar.gz':  # Archive itself has a reserved public name.
                     skipped += 1
                     continue
                 relative.encode('utf-8')
-                fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                try:
-                    inp = os.fdopen(fd, 'rb')
-                except BaseException:
-                    os.close(fd)
-                    raise
-                with inp:
+                with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as inp:
                     if not stat.S_ISREG(os.fstat(inp.fileno()).st_mode):
                         skipped += 1
                         continue
                     target = dest / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with target.open('wb') as out:
-                        while True:
-                            chunk = inp.read(65536)
-                            if not chunk:
-                                break
+                        while chunk := inp.read(65536):
                             total += len(chunk)
                             if total > TAR_CAP:
                                 raise OverflowError('artifact data exceeds 512 MiB')
@@ -265,10 +235,8 @@ def publish(job):
             job.update(manifest=manifest, artifacts=sorted(manifest), published_ok=True)
     except (OSError, OverflowError, tarfile.TarError, UnicodeError) as exc:
         _rmtree(dest)
-        try:
+        with suppress(OSError):
             (base / 'work.tar.gz.tmp').unlink(missing_ok=True)
-        except OSError:
-            pass
         with CV:
             job['artifacts_truncated'] = isinstance(exc, OverflowError)
             job['publication_error'] = {'code': 'artifact_limit' if isinstance(exc, OverflowError) else 'storage_error', 'detail': str(exc)}
@@ -283,32 +251,31 @@ def finish(job, state, reason=None):
         updated['reason'] = {'code': reason}
     else:
         updated.pop('reason', None)
-    replaced = False
+    updated.pop('_sync_error', None)
+    def apply():
+        job.clear()
+        job.update(updated)
+        audit('finished', job)
     try:
-        save(updated)
-        replaced = True
-    except PostReplaceSyncError:
-        replaced = True
+        save(updated, apply)
+    except OSError:
+        job['_sync_error'] = True
+        CV.notify_all()
         raise
-    finally:
-        if replaced:
-            job.clear()
-            job.update(updated)
-            audit('finished', job)
-            CV.notify_all()
+    CV.notify_all()
 
 
 def execute(job):
     base = folder(job)
     name = 'fleet-gateway-' + job['job_id']
-    proc = None
-    reader = None
+    proc = reader = None
     container_attempted = False
     state, reason = 'failed', 'docker_error'
-    try:
+    def cancelled():
         with CV:
-            cancelled = job.get('cancel_requested', False) or STOP.is_set()
-        if not cancelled:
+            return job.get('cancel_requested', False) or STOP.is_set()
+    try:
+        if not cancelled():
             container_attempted = True
             args = ['docker', 'create', '--rm', '--name', name, '--label', f'{LABEL}={job["job_id"]}', '--label', OWNER,
                     '--memory', '2g', '--memory-swap', '2g', '--cpus', '2', '--pids-limit', '256',
@@ -318,69 +285,54 @@ def execute(job):
             created = command(args, 60)
             if created.returncode:
                 raise RuntimeError(created.stderr.decode(errors='replace'))
-            with CV:
-                cancelled = job.get('cancel_requested', False) or STOP.is_set()
-        if not cancelled:
+        if not cancelled():
             copied = command(['docker', 'cp', str(base / 'task.sh'), name + ':/task.sh'])
             if copied.returncode:
                 raise RuntimeError(copied.stderr.decode(errors='replace'))
-            with CV:
-                cancelled = job.get('cancel_requested', False) or STOP.is_set()
-        if cancelled:
-            state, reason = 'cancelled', 'cancelled'
+        if cancelled():
+            state = reason = 'cancelled'
         else:
             proc = subprocess.Popen(['docker', 'start', '-a', name], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
             def drain():
                 try:
-                    try:
-                        written = 0
-                        truncated = False
-                        with (base / 'log').open('wb') as out:
-                            while True:
-                                data = proc.stdout.read1(65536)
-                                if not data:
-                                    break
-                                if truncated:
-                                    continue
-                                remaining = LOG_CAP - written
-                                part = data[:remaining]
-                                if part:
-                                    out.write(part)
-                                    out.flush()
-                                    written += len(part)
-                                overflow = len(data) > remaining
-                                with CV:
-                                    job['log_size'] = written
-                                    if overflow:
-                                        job['log_truncated'] = True
-                                        truncated = True
-                    except OSError as exc:
-                        with CV:
-                            job['log_error'] = str(exc)
-                        # Keep draining so a full pipe cannot block container cleanup.
-                        try:
-                            while proc.stdout.read(65536):
-                                pass
-                        except OSError:
+                    written, truncated = 0, False
+                    with (base / 'log').open('wb') as out:
+                        while data := proc.stdout.read1(65536):
+                            if truncated:
+                                continue
+                            remaining = LOG_CAP - written
+                            part = data[:remaining]
+                            if part:
+                                out.write(part)
+                                out.flush()
+                                written += len(part)
+                            overflow = len(data) > remaining
+                            with CV:
+                                job['log_size'] = written
+                                if overflow:
+                                    job['log_truncated'] = True
+                                    truncated = True
+                except OSError as exc:
+                    with CV:
+                        job['log_error'] = str(exc)
+                    # Keep draining so a full pipe cannot block container cleanup.
+                    with suppress(OSError):
+                        while proc.stdout.read(65536):
                             pass
                 finally:
-                    try:
+                    with suppress(OSError):
                         proc.stdout.close()
-                    except OSError:
-                        pass
 
             t = threading.Thread(target=drain, daemon=True)
             t.start()
             reader = t
             deadline = time.monotonic() + job['timeout_seconds']
             while proc.poll() is None:
-                with CV:
-                    cancelled = job.get('cancel_requested', False) or STOP.is_set()
-                if cancelled or time.monotonic() >= deadline:
-                    state = 'cancelled' if cancelled else 'timed_out'
-                    reason = state
+                is_cancelled = cancelled()
+                if is_cancelled or time.monotonic() >= deadline:
+                    state = reason = 'cancelled' if is_cancelled else 'timed_out'
                     break
                 time.sleep(0.1)
             else:
@@ -397,14 +349,9 @@ def execute(job):
         while container_attempted and not remove_container(job['job_id']):
             with CV:
                 if job.get('reason') != {'code': 'cleanup_pending'}:
-                    updated = {**job, 'reason': {'code': 'cleanup_pending'}}
-                    try:
-                        save(updated)
-                        job['reason'] = updated['reason']
-                    except PostReplaceSyncError:
-                        job['reason'] = updated['reason']
-                    except OSError:
-                        pass
+                    with suppress(OSError):
+                        updated = {**job, 'reason': {'code': 'cleanup_pending'}}
+                        save(updated, lambda: job.update(reason=updated['reason']))
             time.sleep(2)
         if proc:
             try:
@@ -414,11 +361,6 @@ def execute(job):
                 proc.wait()
         if reader:
             reader.join(timeout=10)
-        elif proc and proc.stdout:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
         publish(job)
         with CV:
             if job.get('log_error') and state == 'succeeded':
@@ -426,12 +368,12 @@ def execute(job):
             if not job['published_ok'] and state == 'succeeded':
                 state, reason = 'failed', 'publication_error'
             if job.get('cancel_requested'):
-                state, reason = 'cancelled', 'cancelled'
+                state = reason = 'cancelled'
                 job['execution_ok'] = False
             finish(job, state, reason)
 
 
-def worker():
+def worker(on_abort=None):
     global ACTIVE
     while not STOP.is_set():
         try:
@@ -445,16 +387,16 @@ def worker():
                     continue
                 ACTIVE = jid
                 updated = {**job, 'state': 'running', 'started_at': time.time()}
-                try:
-                    save(updated)
-                except PostReplaceSyncError:
-                    job.update(updated)
-                    raise
-                job.update(updated)
+                save(updated, lambda: job.update(updated))
             execute(job)
         except Exception as exc:
-            # Fail closed: do not release the worker on unexpected persistence errors.
+            # Fail closed: stop accepting work and shut down for supervisor restart.
             print(f'worker stopped: {exc}', file=sys.stderr, flush=True)
+            STOP.set()
+            with CV:
+                CV.notify_all()
+            if on_abort:
+                on_abort()
             return
         with CV:
             ACTIVE = None
@@ -485,22 +427,8 @@ def janitor():
             for path in expired_dirs:
                 _rmtree(path)
         mono = time.monotonic()
-        if not STOP.is_set() and (last_sweep is None or mono - last_sweep >= 3600) and sweep_orphans():
+        if (last_sweep is None or mono - last_sweep >= 3600) and sweep_orphans():
             last_sweep = mono
-
-
-def _replay_or_stopping(key):
-    if key:
-        with CV:
-            existing = KEYS[key]['job_id'] if key in KEYS and KEYS[key]['expires_at'] > time.time() else None
-            stopping = STOP.is_set()
-        if existing:
-            return (202, {'job_id': existing}, None)
-        if stopping:
-            return (503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
-    elif STOP.is_set():
-        return (503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
-    return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -525,16 +453,10 @@ class Handler(BaseHTTPRequestHandler):
             if 'Transfer-Encoding' in self.headers:
                 raise ValueError('Transfer-Encoding unsupported')
             lengths = self.headers.get_all('Content-Length', [])
-            if len(lengths) != 1:
-                raise ValueError('one Content-Length required')
-            raw_len = lengths[0].strip()
-            if not raw_len.isascii() or not raw_len.isdigit():
+            if len(lengths) != 1 or not (raw_len := lengths[0].strip()).isascii() or not raw_len.isdigit():
                 raise ValueError('invalid Content-Length')
             trimmed = raw_len.lstrip('0') or '0'
-            if len(trimmed) > 7:
-                return self.send(413, {'error': 'body_too_large'})
-            length = int(trimmed)
-            if length > 1024**2:
+            if len(trimmed) > 7 or (length := int(trimmed)) > 1024**2:
                 return self.send(413, {'error': 'body_too_large'})
             if length <= 0:
                 raise ValueError('empty body')
@@ -559,13 +481,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(408, {'error': 'request_timeout'})
         except (ValueError, OSError, RecursionError) as exc:
             return self.send(400, {'error': str(exc)})
-        early = _replay_or_stopping(key)
-        if early:
-            return self.send(*early)
+        if key:
+            with CV:
+                existing = KEYS[key]['job_id'] if key in KEYS and KEYS[key]['expires_at'] > time.time() else None
+            if existing:
+                return self.send(202, {'job_id': existing})
+        if STOP.is_set():
+            return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
         status = health()
-        early = _replay_or_stopping(key)
-        if early:
-            return self.send(*early)
+        if STOP.is_set():
+            return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
         if not status['ok']:
             return self.send(503, {'error': 'worker_unavailable', **status}, {'Retry-After': '5'})
         identity = whois(self.client_address[0])
@@ -585,7 +510,6 @@ class Handler(BaseHTTPRequestHandler):
                            published_ok=False, expires_at=None, artifacts_truncated=False,
                            timeout_seconds=timeout, idempotency_key=key,
                            caller={'ip': self.client_address[0], 'whois_status': identity['status'], 'tailscale': identity})
-                keys_replaced = False
                 try:
                     base = folder(job)
                     (base / 'scratch' / 'work').mkdir(parents=True)
@@ -596,19 +520,17 @@ class Handler(BaseHTTPRequestHandler):
                     (base / 'log').touch()
                     save(job)
                     if key:
-                        updated_keys = {**KEYS, key: {'job_id': jid, 'expires_at': job['created_at'] + 86400}}
+                        entry = {'job_id': jid, 'expires_at': job['created_at'] + 86400}
+                        replaced = []
                         try:
-                            atomic(ROOT / 'idempotency.json', updated_keys)
-                        except PostReplaceSyncError:
-                            keys_replaced = True
-                            raise
-                        KEYS[key] = updated_keys[key]
-                except OSError as exc:
-                    if keys_replaced:
-                        try:
-                            atomic(ROOT / 'idempotency.json', KEYS)
+                            atomic(ROOT / 'idempotency.json', {**KEYS, key: entry}, lambda: replaced.append(True))
                         except OSError:
-                            pass
+                            if replaced:
+                                with suppress(OSError):
+                                    atomic(ROOT / 'idempotency.json', KEYS)
+                            raise
+                        KEYS[key] = entry
+                except OSError as exc:
                     _rmtree(folder(job))
                     err = (503, {'error': 'storage_error', 'detail': str(exc)}, None)
                 else:
@@ -629,11 +551,9 @@ class Handler(BaseHTTPRequestHandler):
             status = None if STOP.is_set() else health()
             if STOP.is_set():
                 with CV:
-                    payload = {
-                        'ok': False, 'error': 'gateway_shutting_down',
-                        'workers': [{'state': 'busy' if ACTIVE else 'idle', 'job_id': ACTIVE}],
-                        'queue_length': len(QUEUE), 'version': VERSION,
-                    }
+                    payload = {'ok': False, 'error': 'gateway_shutting_down',
+                               'workers': [{'state': 'busy' if ACTIVE else 'idle', 'job_id': ACTIVE}],
+                               'queue_length': len(QUEUE), 'version': VERSION}
                 return self.send(503, payload, {'Retry-After': '5'})
             return self.send(200 if status['ok'] else 503, status)
         if parsed.path == '/whoami':
@@ -650,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
             if not job:
                 err = (404, {'error': 'not_found'})
             elif len(parts) == 3:
-                snapshot = {k: v for k, v in job.items() if k not in ('manifest', 'idempotency_key')}
+                snapshot = {k: v for k, v in job.items() if not k.startswith('_') and k not in ('manifest', 'idempotency_key')}
             else:
                 path = None
                 if len(parts) == 4 and parts[3] == 'log':
@@ -658,36 +578,36 @@ class Handler(BaseHTTPRequestHandler):
                     if len(offsets) != 1 or len(offsets[0]) > 4000 or not offsets[0].isascii() or not offsets[0].isdigit():
                         err = (400, {'error': 'invalid_offset'})
                     else:
-                        try:
-                            offset = int(offsets[0])
-                        except ValueError:
-                            err = (400, {'error': 'invalid_offset'})
-                        else:
-                            path = folder(job) / 'log'
-                            content_type = 'text/plain; charset=utf-8'
+                        offset = int(offsets[0])
+                        path = folder(job) / 'log'
+                        content_type = 'text/plain; charset=utf-8'
                 elif len(parts) >= 5 and parts[3] == 'artifacts':
                     name = unquote('/'.join(parts[4:]))
                     entry = job['manifest'].get(name)
-                    if not entry:
+                    base = folder(job)
+                    if not isinstance(entry, str):
                         err = (404, {'error': 'not_in_manifest'})
+                    elif name == 'work.tar.gz' and entry == 'work.tar.gz' and not (base / 'work.tar.gz').is_symlink():
+                        path, content_type = base / 'work.tar.gz', 'application/octet-stream'
                     else:
-                        path = folder(job) / entry
-                        content_type = 'application/octet-stream'
+                        try:
+                            pub = (base / 'published').resolve()
+                            cand = (base / entry).resolve()
+                        except (OSError, ValueError):
+                            cand = pub = None
+                        if cand and cand.is_relative_to(pub) and cand != pub:
+                            path, content_type = cand, 'application/octet-stream'
+                        else:
+                            err = (404, {'error': 'not_in_manifest'})
                 else:
                     err = (404, {'error': 'not_found'})
                 if path is not None:
-                    fd = None
                     try:
-                        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                        st = os.fstat(fd)
-                        if not stat.S_ISREG(st.st_mode):
-                            raise OSError('not a regular file')
-                        inp = os.fdopen(fd, 'rb')
-                        fd = None
-                        size = st.st_size
+                        inp = path.open('rb')
+                        size = os.fstat(inp.fileno()).st_size
                     except OSError:
-                        if fd is not None:
-                            os.close(fd)
+                        if inp:
+                            inp.close()
                         err = (404, {'error': 'expired'})
                     else:
                         limit = min(job['log_size'], size) if parts[3] == 'log' else size
@@ -699,10 +619,7 @@ class Handler(BaseHTTPRequestHandler):
         with inp:
             remaining = max(0, limit - offset)
             if remaining:
-                try:
-                    inp.seek(offset)
-                except OSError:
-                    return self.send(404, {'error': 'expired'})
+                inp.seek(offset)
             self.send_response(200)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(remaining))
@@ -731,24 +648,21 @@ class Handler(BaseHTTPRequestHandler):
                         try:
                             finish(job, 'cancelled', 'cancelled')
                         finally:
-                            if job['state'] != 'queued':
-                                try:
-                                    QUEUE.remove(job['job_id'])
-                                except ValueError:
-                                    pass
+                            if job['state'] != 'queued' and job['job_id'] in QUEUE:
+                                QUEUE.remove(job['job_id'])
                         resp = (200, {'job_id': job['job_id'], 'state': job['state']})
                     elif job['state'] == 'running':
                         if not job.get('cancel_requested'):
-                            try:
-                                save({**job, 'cancel_requested': True})
-                            except PostReplaceSyncError:
-                                job['cancel_requested'] = True
-                                raise
-                            job['cancel_requested'] = True
+                            save({**job, 'cancel_requested': True}, lambda: job.update(cancel_requested=True))
                         # The worker owns create/start/kill sequencing; avoid a create-vs-kill race.
-                        done = CV.wait_for(lambda: job['state'] != 'running', timeout=25)
-                        resp = (200, {'job_id': job['job_id'], 'state': job['state']}) if done else (
-                            202, {'job_id': job['job_id'], 'state': 'cancelling'})
+                        done = CV.wait_for(lambda: job['state'] != 'running' or job.get('_sync_error'), timeout=25)
+                        if job.get('_sync_error'):
+                            resp = (503, {'error': 'storage_error', 'detail': 'job state sync failed'})
+                        else:
+                            resp = (200, {'job_id': job['job_id'], 'state': job['state']}) if done else (
+                                202, {'job_id': job['job_id'], 'state': 'cancelling'})
+                    elif job.get('_sync_error'):
+                        resp = (503, {'error': 'storage_error', 'detail': 'job state sync failed'})
                     else:
                         resp = (200, {'job_id': job['job_id'], 'state': job['state']})
                 except OSError as exc:
@@ -756,52 +670,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send(*resp)
 
 
-def _root_is_symlink():
-    if ROOT.is_symlink():
-        return True
-    try:
-        return RAW_ROOT.is_symlink() and RAW_ROOT.resolve() == ROOT
-    except OSError:
-        return RAW_ROOT.is_symlink()
-
-
 def load_state():
     now = time.time()
-    try:
-        (ROOT / 'idempotency.tmp').unlink(missing_ok=True)
-    except OSError:
-        pass
     if (ROOT / 'idempotency.json').exists():
         KEYS.update(json.loads((ROOT / 'idempotency.json').read_text(encoding='utf-8')))
     keys_changed = False
-    jobs_dir = ROOT / 'jobs'
-    if not _root_is_symlink() and not jobs_dir.is_symlink() and jobs_dir.is_dir():
-        for entry in jobs_dir.iterdir():
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-            path = entry / 'job.json'
-            if path.is_symlink():
-                continue
-            if not path.exists():
-                if len(entry.name) == 32 and all(c in '0123456789abcdef' for c in entry.name):
-                    _rmtree(entry)
-                continue
-            for tmp_name in ('job.tmp', 'work.tar.gz.tmp'):
-                try:
-                    (entry / tmp_name).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            job = json.loads(path.read_text(encoding='utf-8'))
-            JOBS[job['job_id']] = job
-            key = job.get('idempotency_key')
-            if key:
-                exp = job['created_at'] + 86400
-                if exp > now and (key not in KEYS or exp > KEYS[key]['expires_at']):
-                    KEYS[key] = {'job_id': job['job_id'], 'expires_at': exp}
-                    keys_changed = True
-            if job['state'] in ('queued', 'running'):
-                with CV:
-                    finish(job, 'failed', 'gateway_restart')
+    for path in (ROOT / 'jobs').glob('*/job.json'):
+        job = json.loads(path.read_text(encoding='utf-8'))
+        JOBS[job['job_id']] = job
+        key = job.get('idempotency_key')
+        if key:
+            exp = job['created_at'] + 86400
+            if exp > now and (key not in KEYS or exp > KEYS[key]['expires_at']):
+                KEYS[key] = {'job_id': job['job_id'], 'expires_at': exp}
+                keys_changed = True
+        if job['state'] in ('queued', 'running'):
+            with CV:
+                finish(job, 'failed', 'gateway_restart')
     if keys_changed:
         atomic(ROOT / 'idempotency.json', KEYS)
 
@@ -816,25 +701,24 @@ def main():
         sys.exit('No Tailscale IPv4; set FLEET_GATEWAY_BIND_HOST explicitly (fail closed).')
     if not 1 <= PORT <= 65535 or CAPACITY < 1 or RESERVE < 0 or RETENTION < 1:
         sys.exit('Invalid port, queue, reserve, or retention configuration')
-    if _root_is_symlink() or (ROOT / 'jobs').is_symlink():
+    raw_root = Path(os.environ.get('WORKER_ROOT', '/var/lib/fleet-gateway'))
+    if raw_root.is_symlink() or ROOT.is_symlink() or (ROOT / 'jobs').is_symlink():
         sys.exit('WORKER_ROOT and WORKER_ROOT/jobs must not be symlinks')
     (ROOT / 'jobs').mkdir(parents=True, exist_ok=True)
     # Single process owns a root; prevents a second gateway reconciling live work.
     import fcntl
-    lock = (ROOT / 'gateway.lock').open('a', encoding='utf-8')
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock.close()
-        sys.exit('Another fleet-gateway instance owns this WORKER_ROOT.')
-    try:
+    with (ROOT / 'gateway.lock').open('a', encoding='utf-8') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit('Another fleet-gateway instance owns this WORKER_ROOT.')
         load_state()
         # Do not dispatch while an old container may still be running.
         def start_worker():
             while not sweep_orphans():
                 if STOP.wait(2):
                     return
-            worker()
+            worker(on_abort=server.shutdown)
         server = ThreadingHTTPServer((bind, PORT), Handler)
         server.daemon_threads = True
         def stop(_signum, _frame):
@@ -860,8 +744,6 @@ def main():
                 CV.notify_all()
             server.server_close()
             thread.join(timeout=30)
-    finally:
-        lock.close()
 
 
 if __name__ == '__main__':
