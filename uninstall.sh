@@ -40,7 +40,7 @@ for record in (root / 'jobs').glob('*/job.json'):
         continue
     if isinstance(job, dict) and job.get('job_id') == record.parent.name and job.get('job_type') == 'shell':
         shutil.rmtree(record.parent)
-for name in ('idempotency.json', 'gateway.lock'):
+for name in ('idempotency.json', 'idempotency.tmp', 'gateway.lock'):
     (root / name).unlink(missing_ok=True)
 if audit.is_absolute() and audit.is_file():
     audit.unlink(missing_ok=True)

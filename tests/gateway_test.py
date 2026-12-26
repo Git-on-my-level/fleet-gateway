@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Behavioral unit tests for gateway/fleet_gateway.py (no Docker required)."""
 import contextlib
+import errno
 import http.client
 import io
 import json
@@ -76,6 +77,15 @@ class GatewayTestBase(unittest.TestCase):
         proc.wait.return_value = rc
         return proc, pipe
 
+    def fail_fsync(self, nth, code=errno.EIO):
+        real_fsync, calls = os.fsync, [0]
+        def _fsync(fd):
+            calls[0] += 1
+            if calls[0] == nth:
+                raise OSError(code, os.strerror(code))
+            return real_fsync(fd)
+        return mock.patch.object(fg.os, 'fsync', side_effect=_fsync)
+
 
 class GatewayCoreTest(GatewayTestBase):
     def test_whois_parsing(self):
@@ -105,7 +115,7 @@ class GatewayCoreTest(GatewayTestBase):
             self.assertEqual(fg.command(['docker'], timeout=5).returncode, 127)
         self.assertEqual(fg.command(['/nonexistent-fleet-gateway-binary']).returncode, 127)
 
-    def test_atomic_cleanup_and_post_replace_sync_resilience(self):
+    def test_atomic_cleanup_and_dir_sync_semantics(self):
         target = self.tmp / 'state.json'
         with self.assertRaises(TypeError):
             fg.atomic(target, {'bad': object()})
@@ -116,16 +126,17 @@ class GatewayCoreTest(GatewayTestBase):
                 fg.atomic(target, {'ok': True})
         self.assertFalse(target.with_suffix('.tmp').exists())
 
-        # Post-replace directory fsync error must not raise after state is already replaced.
-        real_fsync, calls = os.fsync, {'n': 0}
-        def fail_dir_sync(fd):
-            calls['n'] += 1
-            if calls['n'] == 2:
-                raise OSError(5, 'dir fsync eio')
-            return real_fsync(fd)
-        with mock.patch.object(fg.os, 'fsync', side_effect=fail_dir_sync):
-            fg.atomic(target, {'committed': True})
-        self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'committed': True})
+        # Directory fsync EINVAL is tolerated; EIO/ENOSPC propagates after on_replace runs.
+        with self.fail_fsync(2, errno.EINVAL):
+            fg.atomic(target, {'einval_ok': True})
+        self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'einval_ok': True})
+
+        applied = []
+        with self.fail_fsync(2, errno.EIO):
+            with self.assertRaises(OSError):
+                fg.atomic(target, {'eio': True}, lambda: applied.append(True))
+        self.assertEqual(applied, [True])
+        self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'eio': True})
 
     def test_remove_container_and_sweep_orphans(self):
         with mock.patch.object(fg, 'command', return_value=subprocess.CompletedProcess([], 0, b'', b'')):
@@ -351,10 +362,19 @@ class GatewayCoreTest(GatewayTestBase):
                 with self.assertRaisesRegex(SystemExit, 'Invalid port'):
                     fg.main()
         fg.PORT = 9494
+
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        sym_root = self.tmp / 'sym_root'
+        sym_root.symlink_to(outside)
+        with mock.patch.dict(os.environ, {'WORKER_ROOT': str(sym_root), 'FLEET_GATEWAY_BIND_HOST': '127.0.0.1'}):
+            with self.assertRaisesRegex(SystemExit, 'must not be symlinks'):
+                fg.main()
+
         lock_file = (fg.ROOT / 'gateway.lock').open('a', encoding='utf-8')
         self.addCleanup(lock_file.close)
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with mock.patch.dict(os.environ, {'FLEET_GATEWAY_BIND_HOST': '127.0.0.1'}):
+        with mock.patch.dict(os.environ, {'FLEET_GATEWAY_BIND_HOST': '127.0.0.1', 'WORKER_ROOT': str(fg.ROOT)}):
             with self.assertRaisesRegex(SystemExit, 'Another fleet-gateway instance'):
                 fg.main()
 
@@ -458,12 +478,20 @@ class GatewayHttpTest(GatewayTestBase):
         self.assertEqual((status, json.loads(data)['error'], hdrs.get('Retry-After')), (503, 'worker_unavailable', '5'))
         self.health_state['ok'] = True
 
-        # Storage failure during job or idempotency persistence rolls back cleanly.
+        # Storage failure (including directory fsync EIO on job.json or idempotency.json) rolls back cleanly.
         for target in ('save', 'atomic'):
             with mock.patch.object(fg, target, side_effect=OSError('ENOSPC')):
                 status, data, _ = self.req('POST', '/jobs', {'script': 'true', 'idempotency_key': 'rollback-' + target})
             self.assertEqual((status, json.loads(data)['error']), (503, 'storage_error'))
             self.assertNotIn('rollback-' + target, fg.KEYS)
+
+        for fail_on_call, key_name in ((2, 'dir-eio-job'), (4, 'dir-eio-idem')):
+            with self.fail_fsync(fail_on_call):
+                status, data, _ = self.req('POST', '/jobs', {'script': 'true', 'idempotency_key': key_name})
+            self.assertEqual((status, json.loads(data)['error']), (503, 'storage_error'))
+            self.assertNotIn(key_name, fg.KEYS)
+        if (fg.ROOT / 'idempotency.json').exists():
+            self.assertEqual(json.loads((fg.ROOT / 'idempotency.json').read_text(encoding='utf-8')), {})
         self.assertEqual((len(fg.JOBS), len(fg.QUEUE), list((fg.ROOT / 'jobs').iterdir())), (0, 0, []))
 
         s1, d1, _ = self.req('POST', '/jobs', {'script': 'echo 1', 'idempotency_key': 'k1'})
@@ -515,11 +543,25 @@ class GatewayHttpTest(GatewayTestBase):
         self.assertNotIn('SUPER_SECRET_SCRIPT', audit_text)
         self.assertNotIn('SUPER_SECRET_KEY', audit_text)
 
-        fg.JOBS[jid]['manifest'] = {'vanished.txt': 'published/vanished.txt'}
-        for bad_path, err in ((f'/jobs/{jid}/artifacts/..%2Fjob.json', 'not_in_manifest'),
-                              (f'/jobs/{jid}/artifacts/task.sh', 'not_in_manifest'),
-                              (f'/jobs/{jid}/artifacts/vanished.txt', 'expired')):
-            code, raw, _ = self.req('GET', bad_path)
+        outside = self.tmp / 'secret.txt'
+        outside.write_text('top-secret', encoding='utf-8')
+        base = fg.folder(fg.JOBS[jid])
+        (base / 'published').mkdir()
+        (base / 'published' / 'ok.txt').write_text('ok', encoding='utf-8')
+        (base / 'published' / 'escape').symlink_to(outside)
+        (base / 'work.tar.gz').write_bytes(b'tar')
+        fg.JOBS[jid]['manifest'] = {
+            'ok.txt': 'published/ok.txt', 'work.tar.gz': 'work.tar.gz', 'vanished.txt': 'published/vanished.txt',
+            'abs.txt': str(outside), 'parent.txt': '../secret.txt', 'job.json': 'job.json',
+            'escape': 'published/escape', 'alias': 'work.tar.gz',
+        }
+        self.assertEqual(self.req('GET', f'/jobs/{jid}/artifacts/ok.txt')[:2], (200, b'ok'))
+        self.assertEqual(self.req('GET', f'/jobs/{jid}/artifacts/work.tar.gz')[:2], (200, b'tar'))
+        for name, err in (('..%2Fjob.json', 'not_in_manifest'), ('task.sh', 'not_in_manifest'),
+                          ('abs.txt', 'not_in_manifest'), ('parent.txt', 'not_in_manifest'),
+                          ('job.json', 'not_in_manifest'), ('escape', 'not_in_manifest'),
+                          ('alias', 'not_in_manifest'), ('vanished.txt', 'expired')):
+            code, raw, _ = self.req('GET', f'/jobs/{jid}/artifacts/{name}')
             self.assertEqual((code, json.loads(raw)['error']), (404, err))
         for raw in (b'GET //[bad/health HTTP/1.1\r\nHost: localhost\r\n\r\n',
                     b'DELETE //[bad/jobs/1 HTTP/1.1\r\nHost: localhost\r\n\r\n'):
@@ -575,6 +617,13 @@ class GatewayHttpTest(GatewayTestBase):
             self.assertEqual(self.req('DELETE', f'/jobs/{running["job_id"]}')[0], 202)
         spy.assert_not_called()
 
+        # Post-replace dir fsync EIO on DELETE returns 503 while keeping disk and memory state consistent.
+        jid_sync = json.loads(self.req('POST', '/jobs', {'script': 'echo sync'})[1])['job_id']
+        with self.fail_fsync(2):
+            self.assertEqual(self.req('DELETE', f'/jobs/{jid_sync}')[0], 503)
+        self.assertEqual(fg.JOBS[jid_sync]['state'], 'cancelled')
+        self.assertNotIn(jid_sync, fg.QUEUE)
+
         # Worker fail-closed on start save error still lets subsequent DELETE cancel cleanly.
         jid2 = json.loads(self.req('POST', '/jobs', {'script': 'echo w'})[1])['job_id']
         with mock.patch.object(fg, 'save', side_effect=OSError('disk full')), contextlib.redirect_stderr(io.StringIO()):
@@ -606,7 +655,7 @@ class GatewayHttpTest(GatewayTestBase):
             h_spy.assert_not_called()
             w_spy.assert_not_called()
 
-        # STOP firing mid-health() still returns gateway_shutting_down and skips whois().
+        # STOP firing mid-health() still returns gateway_shutting_down on both POST /jobs and GET /health.
         for health_ok in (True, False):
             fg.STOP.clear()
             self.health_state['ok'] = health_ok
@@ -619,6 +668,13 @@ class GatewayHttpTest(GatewayTestBase):
             self.assertEqual((code, json.loads(raw)['error'], hdrs.get('Retry-After')),
                              (503, 'gateway_shutting_down', '5'))
             w_spy.assert_not_called()
+
+        fg.STOP.clear()
+        self.health_state['ok'] = True
+        with mock.patch.object(fg, 'health', side_effect=lambda: (fg.STOP.set(), dict(self.health_state))[1]):
+            code, raw, hdrs = self.req('GET', '/health')
+        self.assertEqual((code, json.loads(raw)['error'], hdrs.get('Retry-After')),
+                         (503, 'gateway_shutting_down', '5'))
 
 
 if __name__ == '__main__':

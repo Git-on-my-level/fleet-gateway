@@ -2,6 +2,7 @@
 """Tokenless, single-worker disposable shell gateway. Python 3.10+, stdlib only."""
 import collections
 from contextlib import suppress
+import errno
 import gzip
 import hashlib
 import json
@@ -48,7 +49,7 @@ def command(args, timeout=15):
         return subprocess.CompletedProcess(args, 127, b'', str(exc).encode())
 
 
-def atomic(path, value):
+def atomic(path, value, on_replace=None):
     tmp = path.with_suffix('.tmp')
     try:
         with tmp.open('w', encoding='utf-8') as out:
@@ -60,13 +61,16 @@ def atomic(path, value):
         with suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
-    # Best-effort directory sync: once os.replace succeeded, state is committed on disk.
-    with suppress(OSError):
-        fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    if on_replace:
+        on_replace()
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise
+    finally:
+        os.close(fd)
 
 
 def _rmtree(path):
@@ -91,8 +95,8 @@ def folder(job):
     return ROOT / 'jobs' / job['job_id']
 
 
-def save(job):
-    atomic(folder(job) / 'job.json', job)
+def save(job, on_replace=None):
+    atomic(folder(job) / 'job.json', job, on_replace)
 
 
 def audit(event, job):
@@ -247,11 +251,12 @@ def finish(job, state, reason=None):
         updated['reason'] = {'code': reason}
     else:
         updated.pop('reason', None)
-    save(updated)
-    job.clear()
-    job.update(updated)
-    audit('finished', job)
-    CV.notify_all()
+    def apply():
+        job.clear()
+        job.update(updated)
+        audit('finished', job)
+        CV.notify_all()
+    save(updated, apply)
 
 
 def execute(job):
@@ -339,8 +344,8 @@ def execute(job):
             with CV:
                 if job.get('reason') != {'code': 'cleanup_pending'}:
                     with suppress(OSError):
-                        save({**job, 'reason': {'code': 'cleanup_pending'}})
-                        job['reason'] = {'code': 'cleanup_pending'}
+                        updated = {**job, 'reason': {'code': 'cleanup_pending'}}
+                        save(updated, lambda: job.update(reason=updated['reason']))
             time.sleep(2)
         if proc:
             try:
@@ -376,8 +381,7 @@ def worker():
                     continue
                 ACTIVE = jid
                 updated = {**job, 'state': 'running', 'started_at': time.time()}
-                save(updated)
-                job.update(updated)
+                save(updated, lambda: job.update(updated))
             execute(job)
         except Exception as exc:
             # Fail closed: do not release the worker on unexpected persistence errors.
@@ -506,7 +510,14 @@ class Handler(BaseHTTPRequestHandler):
                     save(job)
                     if key:
                         entry = {'job_id': jid, 'expires_at': job['created_at'] + 86400}
-                        atomic(ROOT / 'idempotency.json', {**KEYS, key: entry})
+                        replaced = []
+                        try:
+                            atomic(ROOT / 'idempotency.json', {**KEYS, key: entry}, lambda: replaced.append(True))
+                        except OSError:
+                            if replaced:
+                                with suppress(OSError):
+                                    atomic(ROOT / 'idempotency.json', KEYS)
+                            raise
                         KEYS[key] = entry
                 except OSError as exc:
                     _rmtree(folder(job))
@@ -526,13 +537,13 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(404, {'error': 'not_found'})
         if parsed.path == '/health':
+            status = None if STOP.is_set() else health()
             if STOP.is_set():
                 with CV:
                     payload = {'ok': False, 'error': 'gateway_shutting_down',
                                'workers': [{'state': 'busy' if ACTIVE else 'idle', 'job_id': ACTIVE}],
                                'queue_length': len(QUEUE), 'version': VERSION}
                 return self.send(503, payload, {'Retry-After': '5'})
-            status = health()
             return self.send(200 if status['ok'] else 503, status)
         if parsed.path == '/whoami':
             if STOP.is_set():
@@ -560,12 +571,23 @@ class Handler(BaseHTTPRequestHandler):
                         path = folder(job) / 'log'
                         content_type = 'text/plain; charset=utf-8'
                 elif len(parts) >= 5 and parts[3] == 'artifacts':
-                    entry = job['manifest'].get(unquote('/'.join(parts[4:])))
-                    if not entry:
+                    name = unquote('/'.join(parts[4:]))
+                    entry = job['manifest'].get(name)
+                    base = folder(job)
+                    if not isinstance(entry, str):
                         err = (404, {'error': 'not_in_manifest'})
+                    elif name == 'work.tar.gz' and entry == 'work.tar.gz' and not (base / 'work.tar.gz').is_symlink():
+                        path, content_type = base / 'work.tar.gz', 'application/octet-stream'
                     else:
-                        path = folder(job) / entry
-                        content_type = 'application/octet-stream'
+                        try:
+                            pub = (base / 'published').resolve()
+                            cand = (base / entry).resolve()
+                        except (OSError, ValueError):
+                            cand = pub = None
+                        if cand and cand.is_relative_to(pub) and cand != pub:
+                            path, content_type = cand, 'application/octet-stream'
+                        else:
+                            err = (404, {'error': 'not_in_manifest'})
                 else:
                     err = (404, {'error': 'not_found'})
                 if path is not None:
@@ -612,14 +634,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 try:
                     if job['state'] == 'queued':
-                        finish(job, 'cancelled', 'cancelled')
-                        if job['job_id'] in QUEUE:
-                            QUEUE.remove(job['job_id'])
+                        try:
+                            finish(job, 'cancelled', 'cancelled')
+                        finally:
+                            if job['state'] != 'queued' and job['job_id'] in QUEUE:
+                                QUEUE.remove(job['job_id'])
                         resp = (200, {'job_id': job['job_id'], 'state': job['state']})
                     elif job['state'] == 'running':
                         if not job.get('cancel_requested'):
-                            save({**job, 'cancel_requested': True})
-                            job['cancel_requested'] = True
+                            save({**job, 'cancel_requested': True}, lambda: job.update(cancel_requested=True))
                         # The worker owns create/start/kill sequencing; avoid a create-vs-kill race.
                         done = CV.wait_for(lambda: job['state'] != 'running', timeout=25)
                         resp = (200, {'job_id': job['job_id'], 'state': job['state']}) if done else (
@@ -662,6 +685,9 @@ def main():
         sys.exit('No Tailscale IPv4; set FLEET_GATEWAY_BIND_HOST explicitly (fail closed).')
     if not 1 <= PORT <= 65535 or CAPACITY < 1 or RESERVE < 0 or RETENTION < 1:
         sys.exit('Invalid port, queue, reserve, or retention configuration')
+    raw_root = Path(os.environ.get('WORKER_ROOT', '/var/lib/fleet-gateway'))
+    if raw_root.is_symlink() or ROOT.is_symlink() or (ROOT / 'jobs').is_symlink():
+        sys.exit('WORKER_ROOT and WORKER_ROOT/jobs must not be symlinks')
     (ROOT / 'jobs').mkdir(parents=True, exist_ok=True)
     # Single process owns a root; prevents a second gateway reconciling live work.
     import fcntl
