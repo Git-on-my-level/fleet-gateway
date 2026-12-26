@@ -165,7 +165,7 @@ done
 [ -n "$host" ] || fail 3 missing_config 'no gateway; set FLEET_GATEWAY_HOST or pass --host URL' \
     'fleet-run health --host http://NODE:9494'
 case "$host" in http://*|https://*) ;; *) host="http://$host" ;; esac
-host=${host%/}
+while [ "${host%/}" != "$host" ]; do host=${host%/}; done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 next='fleet-run health'; id=; own_key=1
@@ -180,27 +180,39 @@ fail_request() {
     fi
     fail "$1" "$2" "$3" "$next" "$retryable"
 }
+nonzero() {
+    case "$1" in
+        ''|*[!0123456789.,]*) return 1 ;;
+        *[123456789]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 request() {
-    local method=$1 path=$2 output=$3 meta code bytes detail rc=0
+    local method=$1 path=$2 output=$3 meta code bytes uploaded pretransfer progressed detail rc=0
     shift 3
     rm -f "$tmp/headers" "$tmp/curl" "$output"
     meta=$(curl --silent --show-error --connect-timeout 5 --max-time 40 -D "$tmp/headers" -o "$output" \
-        -w '%{http_code} %{size_request}' -X "$method" "$host$path" "$@" 2>"$tmp/curl") || rc=$?
-    code=; bytes=0
-    read -r code bytes _ <<< "$meta" || true
-    case "$bytes" in ''|*[!0123456789]*) bytes=0 ;; esac
-    case "$bytes" in *[!0]*) ;; *) bytes=0 ;; esac
-    [ "$method" = GET ] || [ "$bytes" = 0 ] || sent=true
+        -w '%{http_code} %{size_request} %{size_upload} %{time_pretransfer}' -X "$method" "$host$path" "$@" 2>"$tmp/curl") || rc=$?
+    code=; bytes=0; uploaded=0; pretransfer=0; progressed=0
+    read -r code bytes uploaded pretransfer _ <<< "$meta" || true
+    if nonzero "$bytes" || nonzero "$uploaded" || nonzero "$pretransfer"; then
+        progressed=1
+    fi
+    if [ "$method" != GET ] && [ "$progressed" -eq 1 ]; then
+        sent=true
+    fi
     if [ "$rc" -ne 0 ]; then
-        detail=$(sed -n '1s/^curl: ([0-9]*) //p' "$tmp/curl")
+        detail=$(sed -e '1s/^curl: ([0-9]*) //' -e '1q' "$tmp/curl")
+        detail=${detail:-"curl exit $rc"}
         case "$rc" in
             3) next='fleet-run health --host http://NODE:9494'
                fail_request 3 invalid_config "invalid gateway URL: $host" false ;;
-            28) [ "$bytes" = 0 ] || fail_request 8 request_timeout "gateway did not respond in time: $detail" true ;;
+            28) [ "$progressed" -eq 0 ] || fail_request 8 request_timeout "gateway did not respond in time: $detail" true ;;
             60) fail_request 6 transport "$detail" false ;;
         esac
         fail_request 6 transport "gateway unreachable: $detail" true
     fi
+    [ "$method" = GET ] || sent=true
     case "$code" in 2??) return ;; esac
     # These responses mean the gateway refused the write.
     case "$method:$code" in GET:*) ;; *:4??|*:503) sent=false ;; esac
@@ -230,10 +242,10 @@ print((" (retry after " + after + "s)" if after else "") + (" " + body if body e
         *) fail_request 6 http_error "$detail" false ;;
     esac
 }
-bad_response() { fail 6 bad_response 'unexpected response; is this a fleet gateway?' "$next"; }
+bad_response() { fail_request 6 bad_response 'unexpected response; is this a fleet gateway?' false; }
 field() {
     python3 -c 'import json,sys
-with open(sys.argv[1]) as f:
+with open(sys.argv[1], encoding="utf-8") as f:
     d = json.load(f)
 if not isinstance(d, dict) or sys.argv[2] not in d or isinstance(d[sys.argv[2]], (dict, list)):
     sys.exit(1)
@@ -241,7 +253,7 @@ print(d[sys.argv[2]])' "$1" "$2" 2>/dev/null || bad_response
 }
 emit() {
     python3 -c 'import json,sys
-with open(sys.argv[1]) as f:
+with open(sys.argv[1], encoding="utf-8") as f:
     print(json.dumps(json.load(f), separators=(",", ":")))' \
         "$1" > "$tmp/out" 2>/dev/null || bad_response
     cat "$tmp/out"
@@ -276,7 +288,7 @@ request POST /jobs "$tmp/body" -H 'Content-Type: application/json' -H 'Expect:' 
 job_id=$(field "$tmp/body" job_id)
 case "$job_id" in *[!0123456789abcdef]*) bad_response ;; esac
 [ "${#job_id}" -eq 32 ] || bad_response
-id=$job_id; sent=true; next="fleet-run status $id"
+id=$job_id; next="fleet-run status $id"
 if [ "$wait_job" -eq 0 ]; then
     if [ "$json" -eq 1 ]; then emit "$tmp/body"; else echo "$id"; fi
     exit 0
@@ -292,7 +304,7 @@ tail -n 30 "$tmp/log" >&2
 exit_code=$(field "$tmp/status" exit_code)
 echo "exit_code=$exit_code" >&2
 if python3 -c 'import json,sys
-with open(sys.argv[1]) as f:
+with open(sys.argv[1], encoding="utf-8") as f:
     a = json.load(f).get("artifacts")
 sys.exit(not (isinstance(a, list) and "work.tar.gz" in a))' "$tmp/status" 2>/dev/null; then
     request GET "/jobs/$id/artifacts/work.tar.gz" "$tmp/work.tar.gz"

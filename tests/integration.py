@@ -259,10 +259,23 @@ finally:
         try:
             shutil.rmtree(TMP)
         except PermissionError:
-            jobs = TMP / 'data' / 'jobs'
-            if not jobs.exists():
-                raise
-            subprocess.run(['docker', 'run', '--rm', '--user', '0:0', '-v', f'{jobs}:/jobs', 'fleet-gateway-worker:1',
-                            'bash', '-c', 'shopt -s dotglob nullglob; rm -rf /jobs/*/scratch/*'],
-                           capture_output=True, check=True, timeout=60)
-            shutil.rmtree(TMP)
+            for parent, dirs, _ in os.walk(TMP, followlinks=False):
+                for name in dirs:
+                    child = os.path.join(parent, name)
+                    if not os.path.islink(child):
+                        try:
+                            os.chmod(child, 0o700)
+                        except OSError:
+                            pass
+            try:
+                shutil.rmtree(TMP)
+            except PermissionError:
+                jobs = TMP / 'data' / 'jobs'
+                if not jobs.exists():
+                    raise
+                subprocess.run(
+                    ['docker', 'run', '--rm', '--user', '0:0', '-v', f'{jobs}:/jobs', 'fleet-gateway-worker:1',
+                     'bash', '-c', 'shopt -s dotglob nullglob; chmod -R u+rwx /jobs/*/scratch/* 2>/dev/null || true; rm -rf /jobs/*/scratch/*'],
+                    capture_output=True, check=True, timeout=60,
+                )
+                shutil.rmtree(TMP)
