@@ -110,6 +110,13 @@ class GatewayCoreTest(GatewayTestBase):
                 with mock.patch.object(fg, 'command', return_value=subprocess.CompletedProcess([], rc, out, b'')):
                     self.assertEqual(fg.whois('100.64.0.3'), {'status': 'unavailable'})
 
+        # Direct whois() also short-circuits during shutdown without spawning tailscale.
+        fg.STOP.set()
+        with mock.patch.object(fg, 'command') as cmd:
+            self.assertEqual(fg.whois('100.64.0.4'), {'status': 'unavailable'})
+        cmd.assert_not_called()
+        fg.STOP.clear()
+
     def test_health_handles_disk_usage_error(self):
         ok_proc = subprocess.CompletedProcess([], 0, b'29.0\n', b'')
         with mock.patch.object(fg, 'command', return_value=ok_proc), \
@@ -183,6 +190,23 @@ class GatewayCoreTest(GatewayTestBase):
                 mock.patch.object(fg, 'remove_container', return_value=False):
             self.assertFalse(fg.sweep_orphans())
 
+        # STOP short-circuits sweep_orphans() both before docker ps and before remove_container().
+        fg.STOP.set()
+        with mock.patch.object(fg, 'command') as cmd:
+            self.assertFalse(fg.sweep_orphans())
+        cmd.assert_not_called()
+        fg.STOP.clear()
+
+        def stop_during_ps(args, timeout=15):
+            fg.STOP.set()
+            return subprocess.CompletedProcess(args, 0, b'orphan1\n', b'')
+
+        with mock.patch.object(fg, 'command', side_effect=stop_during_ps), \
+                mock.patch.object(fg, 'remove_container') as rm:
+            self.assertFalse(fg.sweep_orphans())
+        rm.assert_not_called()
+        fg.STOP.clear()
+
     def test_publish_filters_entries_and_fails_closed_on_unreadable_dir(self):
         job = self.make_job('1' * 32)
         work = fg.folder(job) / 'scratch' / 'work'
@@ -223,6 +247,19 @@ class GatewayCoreTest(GatewayTestBase):
         self.assertFalse(job2['published_ok'])
         self.assertEqual(job2['publication_error']['code'], 'storage_error')
         self.assertFalse((fg.folder(job2) / 'published').exists())
+
+        # Non-UTF-8 surrogate-escaped filenames (possible on Linux) fail publication cleanly without crashing worker.
+        job3 = self.make_job('a' * 32)
+        work3 = fg.folder(job3) / 'scratch' / 'work'
+        fake_walk_entries = [(str(work3), [], ['bad\udcffname.txt'])]
+        fake_st = os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        with mock.patch.object(fg.os, 'walk', return_value=fake_walk_entries), \
+                mock.patch.object(Path, 'lstat', return_value=fake_st):
+            fg.publish(job3)
+        self.assertFalse(job3['published_ok'])
+        self.assertEqual(job3['publication_error']['code'], 'storage_error')
+        self.assertFalse((fg.folder(job3) / 'published').exists())
+        self.assertFalse((fg.folder(job3) / 'work.tar.gz.tmp').exists())
 
     def test_publish_fstat_skip_leaves_no_orphan_file(self):
         job = self.make_job('3' * 32)
@@ -272,13 +309,34 @@ class GatewayCoreTest(GatewayTestBase):
         ok_proc = subprocess.CompletedProcess([], 0, b'', b'')
         job = self.make_job('7' * 32)
         fg.STOP.set()
-        with mock.patch.object(fg, 'command', return_value=ok_proc), \
-                mock.patch.object(fg, 'remove_container', return_value=True), \
+        with mock.patch.object(fg, 'command', return_value=ok_proc) as cmd, \
+                mock.patch.object(fg, 'remove_container', return_value=True) as rm, \
                 mock.patch.object(fg.subprocess, 'Popen') as popen:
             fg.execute(job)
+        cmd.assert_not_called()
+        rm.assert_not_called()
         popen.assert_not_called()
         self.assertEqual(job['state'], 'cancelled')
         self.assertEqual(job['reason'], {'code': 'cancelled'})
+        fg.STOP.clear()
+
+        # STOP during docker create skips docker cp and docker start, but still removes the created container.
+        job_mid = self.make_job('a' * 32)
+        cmds = []
+
+        def stop_on_create(args, timeout=15):
+            cmds.append(args[:2])
+            fg.STOP.set()
+            return ok_proc
+
+        with mock.patch.object(fg, 'command', side_effect=stop_on_create), \
+                mock.patch.object(fg, 'remove_container', return_value=True) as rm_mid, \
+                mock.patch.object(fg.subprocess, 'Popen') as popen_mid:
+            fg.execute(job_mid)
+        self.assertEqual(cmds, [['docker', 'create']])
+        rm_mid.assert_called_once_with(job_mid['job_id'])
+        popen_mid.assert_not_called()
+        self.assertEqual(job_mid['state'], 'cancelled')
         fg.STOP.clear()
 
         # Transient remove_container failure sets cleanup_pending, then clears on success.
@@ -416,6 +474,35 @@ class GatewayCoreTest(GatewayTestBase):
         persisted_keys = json.loads((fg.ROOT / 'idempotency.json').read_text(encoding='utf-8'))
         self.assertEqual(persisted_keys['only-in-job']['job_id'], queued['job_id'])
         self.assertEqual(persisted_keys['shared-key']['job_id'], 'f' * 32)
+
+    def test_load_state_cleans_crash_remnants_and_skips_expired_job_keys(self):
+        now = time.time()
+        expired_job = self.make_job('3' * 32, state='succeeded', key='ancient-key')
+        expired_job['created_at'] = now - 90000
+        fg.save(expired_job)
+        (fg.folder(expired_job) / 'job.tmp').write_text('partial', encoding='utf-8')
+        (fg.folder(expired_job) / 'work.tar.gz.tmp').write_bytes(b'partial')
+        (fg.ROOT / 'idempotency.tmp').write_text('partial', encoding='utf-8')
+        orphan_dir = fg.ROOT / 'jobs' / ('4' * 32)
+        (orphan_dir / 'scratch' / 'work').mkdir(parents=True)
+        broken_link_dir = fg.ROOT / 'jobs' / ('5' * 32)
+        broken_link_dir.mkdir()
+        (broken_link_dir / 'job.json').symlink_to(self.tmp / 'missing-job.json')
+        keep_dir = fg.ROOT / 'jobs' / 'not-a-job-id'
+        keep_dir.mkdir()
+
+        fg.JOBS.clear()
+        fg.KEYS.clear()
+        fg.load_state()
+        self.assertIn(expired_job['job_id'], fg.JOBS)
+        self.assertNotIn('ancient-key', fg.KEYS)
+        self.assertFalse((fg.ROOT / 'idempotency.json').exists())
+        self.assertFalse((fg.ROOT / 'idempotency.tmp').exists())
+        self.assertFalse((fg.folder(expired_job) / 'job.tmp').exists())
+        self.assertFalse((fg.folder(expired_job) / 'work.tar.gz.tmp').exists())
+        self.assertFalse(orphan_dir.exists())
+        self.assertTrue(broken_link_dir.exists())
+        self.assertTrue(keep_dir.exists())
 
     def test_atomic_preserves_original_error_when_unlink_fails(self):
         target = self.tmp / 'state.json'
@@ -627,6 +714,20 @@ class GatewayCoreTest(GatewayTestBase):
         with mock.patch.dict(os.environ, {'FLEET_GATEWAY_BIND_HOST': '127.0.0.1'}):
             with self.assertRaisesRegex(SystemExit, 'Another fleet-gateway instance'):
                 fg.main()
+
+    def test_main_sets_stop_on_serve_forever_exception(self):
+        fg.PORT = 9494
+        fake_server = mock.Mock()
+        fake_server.serve_forever.side_effect = RuntimeError('serve failed')
+        with mock.patch.dict(os.environ, {'FLEET_GATEWAY_BIND_HOST': '127.0.0.1'}), \
+                mock.patch.object(fg, 'ThreadingHTTPServer', return_value=fake_server), \
+                mock.patch.object(fg, 'sweep_orphans', return_value=True), \
+                mock.patch.object(fg.signal, 'signal'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'serve failed'):
+                fg.main()
+        self.assertTrue(fg.STOP.is_set())
+        fake_server.server_close.assert_called_once()
 
 
 class GatewayHttpTest(GatewayTestBase):
@@ -1102,6 +1203,113 @@ class GatewayHttpTest(GatewayTestBase):
         self.assertEqual(json.loads(d_run_del), {'job_id': jid2, 'state': 'cancelling'})
         self.assertTrue(fg.JOBS[jid2].get('cancel_requested'))
         self.assertEqual(fg.ACTIVE, jid2)
+
+        # Repeated DELETE on an already-cancelling running job skips redundant save().
+        with mock.patch.object(fg, 'save', side_effect=OSError('rofs')) as save_spy, \
+                mock.patch.object(fg.CV, 'wait_for', return_value=False):
+            s_dup_del, d_dup_del, _ = self.req('DELETE', f'/jobs/{jid2}')
+        self.assertEqual(s_dup_del, 202)
+        self.assertEqual(json.loads(d_dup_del), {'job_id': jid2, 'state': 'cancelling'})
+        save_spy.assert_not_called()
+
+    def test_shutdown_skips_whois_and_health_across_post_and_get(self):
+        # 1. STOP set while health() succeeds on POST /jobs skips whois() and returns 503 gateway_shutting_down.
+        def stop_during_ok_health():
+            fg.STOP.set()
+            return dict(self.health_state)
+
+        with mock.patch.object(fg, 'health', side_effect=stop_during_ok_health), \
+                mock.patch.object(fg, 'whois') as whois_spy:
+            status, data, hdrs = self.req('POST', '/jobs', {'script': 'echo late'})
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(data)['error'], 'gateway_shutting_down')
+        self.assertEqual(hdrs.get('Retry-After'), '5')
+        whois_spy.assert_not_called()
+
+        # 2. Concurrent key replay created during health() replays 202 without calling whois().
+        fg.STOP.clear()
+        def register_key_during_health():
+            with fg.CV:
+                fg.KEYS['race-after-health'] = {'job_id': '1' * 32, 'expires_at': time.time() + 3600}
+            return dict(self.health_state)
+
+        with mock.patch.object(fg, 'health', side_effect=register_key_during_health), \
+                mock.patch.object(fg, 'whois') as whois_spy:
+            status, data, _ = self.req('POST', '/jobs', {'script': 'echo race', 'idempotency_key': 'race-after-health'})
+        self.assertEqual(status, 202)
+        self.assertEqual(json.loads(data)['job_id'], '1' * 32)
+        whois_spy.assert_not_called()
+
+        # 3. GET /health and GET /whoami return 503 gateway_shutting_down during STOP without blocking probes.
+        fg.STOP.set()
+        with mock.patch.object(fg, 'health') as health_spy, \
+                mock.patch.object(fg, 'whois') as whois_spy:
+            s_h, d_h, h_h = self.req('GET', '/health')
+            s_w, d_w, h_w = self.req('GET', '/whoami')
+        self.assertEqual(s_h, 503)
+        body_h = json.loads(d_h)
+        self.assertFalse(body_h['ok'])
+        self.assertEqual(body_h['error'], 'gateway_shutting_down')
+        self.assertEqual(h_h.get('Retry-After'), '5')
+        self.assertEqual(s_w, 503)
+        self.assertEqual(json.loads(d_w)['error'], 'gateway_shutting_down')
+        self.assertEqual(h_w.get('Retry-After'), '5')
+        health_spy.assert_not_called()
+        whois_spy.assert_not_called()
+
+    def test_post_idempotency_post_replace_sync_error_rolls_back_disk_and_memory(self):
+        # Seed an existing valid key on disk first.
+        s1, d1, _ = self.req('POST', '/jobs', {'script': 'echo keep', 'idempotency_key': 'keep-key'})
+        self.assertEqual(s1, 202)
+        keep_jid = json.loads(d1)['job_id']
+
+        real_atomic = fg.atomic
+        fail_once = {'armed': True}
+
+        def fail_idem_dir_sync(path, value):
+            real_atomic(path, value)
+            if path.name == 'idempotency.json' and fail_once['armed']:
+                fail_once['armed'] = False
+                raise fg.PostReplaceSyncError(5, 'dir fsync eio')
+
+        with mock.patch.object(fg, 'atomic', side_effect=fail_idem_dir_sync):
+            s_err, d_err, _ = self.req('POST', '/jobs', {'script': 'echo ghost', 'idempotency_key': 'ghost-key'})
+        self.assertEqual(s_err, 503)
+        self.assertEqual(json.loads(d_err)['error'], 'storage_error')
+        self.assertNotIn('ghost-key', fg.KEYS)
+        self.assertIn('keep-key', fg.KEYS)
+        disk_keys = json.loads((fg.ROOT / 'idempotency.json').read_text(encoding='utf-8'))
+        self.assertEqual(set(disk_keys), {'keep-key'})
+        self.assertEqual(disk_keys['keep-key']['job_id'], keep_jid)
+        self.assertEqual(sorted(p.name for p in (fg.ROOT / 'jobs').iterdir()), [keep_jid])
+
+        # Subsequent retry with the same key creates a real job instead of replaying a deleted ghost.
+        s_ok, d_ok, _ = self.req('POST', '/jobs', {'script': 'echo ghost', 'idempotency_key': 'ghost-key'})
+        self.assertEqual(s_ok, 202)
+        retry_jid = json.loads(d_ok)['job_id']
+        self.assertIn(retry_jid, fg.JOBS)
+        self.assertTrue((fg.ROOT / 'jobs' / retry_jid / 'job.json').exists())
+
+    def test_post_body_read_timeout_returns_408(self):
+        real_setup = SilentHandler.setup
+
+        def fast_timeout_setup(handler_self):
+            real_setup(handler_self)
+            handler_self.connection.settimeout(0.05)
+
+        with mock.patch.object(SilentHandler, 'setup', fast_timeout_setup):
+            with socket.create_connection(('127.0.0.1', self.port), timeout=5) as sock:
+                sock.sendall(b'POST /jobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\n{"scr')
+                chunks = []
+                while True:
+                    part = sock.recv(4096)
+                    if not part:
+                        break
+                    chunks.append(part)
+        head, _, body = b''.join(chunks).partition(b'\r\n\r\n')
+        status = int(head.splitlines()[0].split()[1])
+        self.assertEqual(status, 408)
+        self.assertEqual(json.loads(body)['error'], 'request_timeout')
 
 
 if __name__ == '__main__':

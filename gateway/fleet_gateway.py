@@ -118,9 +118,13 @@ def audit(event, job):
 
 
 def whois(ip):
+    if STOP.is_set():
+        return {'status': 'unavailable'}
     result = command(['tailscale', 'whois', '--json', ip], 3)
+    if result.returncode != 0:
+        return {'status': 'unavailable'}
     try:
-        data = json.loads(result.stdout) if result.returncode == 0 else {}
+        data = json.loads(result.stdout)
         node = data['Node']
         if not isinstance(node, dict):
             raise TypeError('invalid node')
@@ -128,7 +132,7 @@ def whois(ip):
         user = profile.get('LoginName') if isinstance(profile, dict) else None
         return {'status': 'ok', 'node_name': node.get('Name'),
                 'node_id': node.get('ID'), 'user': user}
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError):
         return {'status': 'unavailable'}
 
 
@@ -161,6 +165,8 @@ def remove_container(job_id):
 
 
 def sweep_orphans():
+    if STOP.is_set():
+        return False
     # Snapshot ACTIVE before and after docker ps so cleanup never kills live work or stalls CV.
     with CV:
         active_before = ACTIVE
@@ -169,6 +175,8 @@ def sweep_orphans():
     if result.returncode:
         return False
     for jid in dict.fromkeys(line.strip() for line in result.stdout.decode(errors='replace').splitlines()):
+        if STOP.is_set():
+            return False
         if not jid:
             continue
         with CV:
@@ -222,6 +230,7 @@ def publish(job):
                 if relative == 'work.tar.gz':
                     skipped += 1
                     continue
+                relative.encode('utf-8')
                 fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 try:
                     inp = os.fdopen(fd, 'rb')
@@ -253,7 +262,7 @@ def publish(job):
         manifest['work.tar.gz'] = 'work.tar.gz'
         with CV:
             job.update(manifest=manifest, artifacts=sorted(manifest), published_ok=True)
-    except (OSError, OverflowError, tarfile.TarError) as exc:
+    except (OSError, OverflowError, tarfile.TarError, UnicodeError) as exc:
         _rmtree(dest)
         try:
             (base / 'work.tar.gz.tmp').unlink(missing_ok=True)
@@ -293,11 +302,13 @@ def execute(job):
     name = 'fleet-gateway-' + job['job_id']
     proc = None
     reader = None
+    container_attempted = False
     state, reason = 'failed', 'docker_error'
     try:
         with CV:
             cancelled = job.get('cancel_requested', False) or STOP.is_set()
         if not cancelled:
+            container_attempted = True
             args = ['docker', 'create', '--rm', '--name', name, '--label', f'{LABEL}={job["job_id"]}', '--label', OWNER,
                     '--memory', '2g', '--memory-swap', '2g', '--cpus', '2', '--pids-limit', '256',
                     '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -306,6 +317,9 @@ def execute(job):
             created = command(args, 60)
             if created.returncode:
                 raise RuntimeError(created.stderr.decode(errors='replace'))
+            with CV:
+                cancelled = job.get('cancel_requested', False) or STOP.is_set()
+        if not cancelled:
             copied = command(['docker', 'cp', str(base / 'task.sh'), name + ':/task.sh'])
             if copied.returncode:
                 raise RuntimeError(copied.stderr.decode(errors='replace'))
@@ -320,6 +334,7 @@ def execute(job):
             def drain():
                 try:
                     try:
+                        written = 0
                         truncated = False
                         with (base / 'log').open('wb') as out:
                             while True:
@@ -328,14 +343,16 @@ def execute(job):
                                     break
                                 if truncated:
                                     continue
+                                remaining = LOG_CAP - written
+                                part = data[:remaining]
+                                if part:
+                                    out.write(part)
+                                    out.flush()
+                                    written += len(part)
+                                overflow = len(data) > remaining
                                 with CV:
-                                    remaining = LOG_CAP - job['log_size']
-                                    part = data[:remaining]
-                                    if part:
-                                        out.write(part)
-                                        out.flush()
-                                        job['log_size'] += len(part)
-                                    if len(data) > remaining:
+                                    job['log_size'] = written
+                                    if overflow:
                                         job['log_truncated'] = True
                                         truncated = True
                     except OSError as exc:
@@ -376,7 +393,7 @@ def execute(job):
             job['error_detail'] = str(exc)
     finally:
         # A dead daemon leaves this worker occupied until removal can be proven.
-        while not remove_container(job['job_id']):
+        while container_attempted and not remove_container(job['job_id']):
             with CV:
                 if job.get('reason') != {'code': 'cleanup_pending'}:
                     updated = {**job, 'reason': {'code': 'cleanup_pending'}}
@@ -467,8 +484,22 @@ def janitor():
             for path in expired_dirs:
                 _rmtree(path)
         mono = time.monotonic()
-        if (last_sweep is None or mono - last_sweep >= 3600) and sweep_orphans():
+        if not STOP.is_set() and (last_sweep is None or mono - last_sweep >= 3600) and sweep_orphans():
             last_sweep = mono
+
+
+def _replay_or_stopping(key):
+    if key:
+        with CV:
+            existing = KEYS[key]['job_id'] if key in KEYS and KEYS[key]['expires_at'] > time.time() else None
+            stopping = STOP.is_set()
+        if existing:
+            return (202, {'job_id': existing}, None)
+        if stopping:
+            return (503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
+    elif STOP.is_set():
+        return (503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -523,22 +554,18 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(key, str) or not 1 <= len(key) <= 256:
                     raise ValueError('idempotency_key must be 1..256 characters')
                 key.encode('utf-8')
+        except TimeoutError:
+            return self.send(408, {'error': 'request_timeout'})
         except (ValueError, OSError, RecursionError) as exc:
             return self.send(400, {'error': str(exc)})
-        if key:
-            with CV:
-                existing = KEYS[key]['job_id'] if key in KEYS and KEYS[key]['expires_at'] > time.time() else None
-                stopping = STOP.is_set()
-            if existing:
-                return self.send(202, {'job_id': existing})
-            if stopping:
-                return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
-        elif STOP.is_set():
-            return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
+        early = _replay_or_stopping(key)
+        if early:
+            return self.send(*early)
         status = health()
+        early = _replay_or_stopping(key)
+        if early:
+            return self.send(*early)
         if not status['ok']:
-            if STOP.is_set():
-                return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
             return self.send(503, {'error': 'worker_unavailable', **status}, {'Retry-After': '5'})
         identity = whois(self.client_address[0])
         err = None
@@ -557,6 +584,7 @@ class Handler(BaseHTTPRequestHandler):
                            published_ok=False, expires_at=None, artifacts_truncated=False,
                            timeout_seconds=timeout, idempotency_key=key,
                            caller={'ip': self.client_address[0], 'whois_status': identity['status'], 'tailscale': identity})
+                keys_replaced = False
                 try:
                     base = folder(job)
                     (base / 'scratch' / 'work').mkdir(parents=True)
@@ -567,11 +595,19 @@ class Handler(BaseHTTPRequestHandler):
                     (base / 'log').touch()
                     save(job)
                     if key:
-                        KEYS[key] = {'job_id': jid, 'expires_at': job['created_at'] + 86400}
-                        atomic(ROOT / 'idempotency.json', KEYS)
+                        updated_keys = {**KEYS, key: {'job_id': jid, 'expires_at': job['created_at'] + 86400}}
+                        try:
+                            atomic(ROOT / 'idempotency.json', updated_keys)
+                        except PostReplaceSyncError:
+                            keys_replaced = True
+                            raise
+                        KEYS[key] = updated_keys[key]
                 except OSError as exc:
-                    if key:
-                        KEYS.pop(key, None)
+                    if keys_replaced:
+                        try:
+                            atomic(ROOT / 'idempotency.json', KEYS)
+                        except OSError:
+                            pass
                     _rmtree(folder(job))
                     err = (503, {'error': 'storage_error', 'detail': str(exc)}, None)
                 else:
@@ -589,9 +625,19 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(404, {'error': 'not_found'})
         if parsed.path == '/health':
-            status = health()
+            status = None if STOP.is_set() else health()
+            if STOP.is_set():
+                with CV:
+                    payload = {
+                        'ok': False, 'error': 'gateway_shutting_down',
+                        'workers': [{'state': 'busy' if ACTIVE else 'idle', 'job_id': ACTIVE}],
+                        'queue_length': len(QUEUE), 'version': VERSION,
+                    }
+                return self.send(503, payload, {'Retry-After': '5'})
             return self.send(200 if status['ok'] else 503, status)
         if parsed.path == '/whoami':
+            if STOP.is_set():
+                return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
             return self.send(200, {'caller_ip': self.client_address[0], 'tailscale': whois(self.client_address[0])})
         parts = parsed.path.split('/')
         err = snapshot = inp = None
@@ -641,9 +687,6 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         if fd is not None:
                             os.close(fd)
-                        if inp:
-                            inp.close()
-                            inp = None
                         err = (404, {'error': 'expired'})
                     else:
                         limit = min(job['log_size'], size) if parts[3] == 'log' else size
@@ -694,12 +737,13 @@ class Handler(BaseHTTPRequestHandler):
                                     pass
                         resp = (200, {'job_id': job['job_id'], 'state': job['state']})
                     elif job['state'] == 'running':
-                        try:
-                            save({**job, 'cancel_requested': True})
-                        except PostReplaceSyncError:
+                        if not job.get('cancel_requested'):
+                            try:
+                                save({**job, 'cancel_requested': True})
+                            except PostReplaceSyncError:
+                                job['cancel_requested'] = True
+                                raise
                             job['cancel_requested'] = True
-                            raise
-                        job['cancel_requested'] = True
                         # The worker owns create/start/kill sequencing; avoid a create-vs-kill race.
                         done = CV.wait_for(lambda: job['state'] != 'running', timeout=25)
                         resp = (200, {'job_id': job['job_id'], 'state': job['state']}) if done else (
@@ -712,21 +756,42 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def load_state():
+    now = time.time()
+    try:
+        (ROOT / 'idempotency.tmp').unlink(missing_ok=True)
+    except OSError:
+        pass
     if (ROOT / 'idempotency.json').exists():
         KEYS.update(json.loads((ROOT / 'idempotency.json').read_text(encoding='utf-8')))
     keys_changed = False
-    for path in (ROOT / 'jobs').glob('*/job.json'):
-        job = json.loads(path.read_text(encoding='utf-8'))
-        JOBS[job['job_id']] = job
-        key = job.get('idempotency_key')
-        if key:
-            exp = job['created_at'] + 86400
-            if key not in KEYS or exp > KEYS[key]['expires_at']:
-                KEYS[key] = {'job_id': job['job_id'], 'expires_at': exp}
-                keys_changed = True
-        if job['state'] in ('queued', 'running'):
-            with CV:
-                finish(job, 'failed', 'gateway_restart')
+    jobs_dir = ROOT / 'jobs'
+    if jobs_dir.is_dir():
+        for entry in jobs_dir.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            path = entry / 'job.json'
+            if path.is_symlink():
+                continue
+            if not path.exists():
+                if len(entry.name) == 32 and all(c in '0123456789abcdef' for c in entry.name):
+                    _rmtree(entry)
+                continue
+            for tmp_name in ('job.tmp', 'work.tar.gz.tmp'):
+                try:
+                    (entry / tmp_name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            job = json.loads(path.read_text(encoding='utf-8'))
+            JOBS[job['job_id']] = job
+            key = job.get('idempotency_key')
+            if key:
+                exp = job['created_at'] + 86400
+                if exp > now and (key not in KEYS or exp > KEYS[key]['expires_at']):
+                    KEYS[key] = {'job_id': job['job_id'], 'expires_at': exp}
+                    keys_changed = True
+            if job['state'] in ('queued', 'running'):
+                with CV:
+                    finish(job, 'failed', 'gateway_restart')
     if keys_changed:
         atomic(ROOT / 'idempotency.json', KEYS)
 
@@ -735,7 +800,8 @@ def main():
     bind = os.environ.get('FLEET_GATEWAY_BIND_HOST', '').strip()
     if not bind:
         result = command(['tailscale', 'ip', '-4'], 5)
-        bind = result.stdout.decode().strip() if result.returncode == 0 else ''
+        lines = result.stdout.decode(errors='replace').splitlines() if result.returncode == 0 else []
+        bind = lines[0].strip() if lines else ''
     if not bind:
         sys.exit('No Tailscale IPv4; set FLEET_GATEWAY_BIND_HOST explicitly (fail closed).')
     if not 1 <= PORT <= 65535 or CAPACITY < 1 or RESERVE < 0 or RETENTION < 1:
@@ -777,6 +843,9 @@ def main():
         try:
             server.serve_forever()
         finally:
+            STOP.set()
+            with CV:
+                CV.notify_all()
             server.server_close()
             thread.join(timeout=30)
     finally:

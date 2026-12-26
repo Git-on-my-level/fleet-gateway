@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-base=$(cd "$(dirname "$0")" && pwd)
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 bind=; install_docker=0; lockdown=0; preflight=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --bind)
             case "${2:-}" in
-                ''|-*) echo 'Option --bind requires an IPv4 address' >&2; exit 2 ;;
+                ''|-*|*[!0123456789.]*) echo 'Option --bind requires an IPv4 address' >&2; exit 2 ;;
             esac
             bind=$2; shift 2 ;;
         --install-docker) install_docker=1; shift ;;
@@ -49,16 +49,16 @@ trap 'rm -f "$candidate"' EXIT
 if [ -f "$config" ]; then cp "$config" "$candidate"; else cp "$base/config.env.example" "$candidate"; fi
 python3 - "$candidate" "$bind" <<'PY'
 import ipaddress, pathlib, sys
-p = pathlib.Path(sys.argv[1]); text = p.read_text(encoding='utf-8')
+p = pathlib.Path(sys.argv[1]); lines = p.read_text(encoding='utf-8').splitlines()
 if sys.argv[2]:
-    lines = text.splitlines()
+    ipaddress.IPv4Address(sys.argv[2])
     if any(line.startswith('FLEET_GATEWAY_BIND_HOST=') for line in lines):
         lines = ['FLEET_GATEWAY_BIND_HOST=' + sys.argv[2] if line.startswith('FLEET_GATEWAY_BIND_HOST=') else line for line in lines]
     else:
         lines.append('FLEET_GATEWAY_BIND_HOST=' + sys.argv[2])
-    text = '\n'.join(lines) + '\n'
+text = '\n'.join(lines) + '\n'
 values = {}
-for line in text.splitlines():
+for line in lines:
     if not line.strip() or line.lstrip().startswith('#'): continue
     key, value = line.split('=', 1)
     if key in values: raise SystemExit('duplicate config key: ' + key)
@@ -68,8 +68,8 @@ for key, low, high in [('FLEET_GATEWAY_PORT',1,65535),('FLEET_GATEWAY_QUEUE_CAPA
     if not low <= int(values[key]) <= high: raise SystemExit('invalid ' + key)
 for key in ('WORKER_ROOT', 'FLEET_GATEWAY_AUDIT'):
     if not pathlib.Path(values[key]).is_absolute(): raise SystemExit(key + ' must be absolute')
-if '"' in values['FLEET_GATEWAY_AUDIT']:
-    raise SystemExit('FLEET_GATEWAY_AUDIT must not contain quotes')
+if any(ch in values['FLEET_GATEWAY_AUDIT'] for ch in ('"', '\\', '{', '}', '\n', '\r')) or any(ch.isspace() for ch in values['FLEET_GATEWAY_AUDIT']):
+    raise SystemExit('FLEET_GATEWAY_AUDIT must not contain quotes, backslashes, braces, or whitespace')
 p.write_text(text, encoding='utf-8')
 PY
 if [ "$preflight" -eq 1 ]; then echo 'Preflight passed. Plan: build image, install gateway/unit/config/logrotate, enable service.'; exit 0; fi
@@ -93,10 +93,16 @@ import json, os, pathlib
 p = pathlib.Path('/etc/docker/daemon.json')
 raw = p.read_text(encoding='utf-8').strip() if p.exists() else ''
 data = json.loads(raw) if raw else {}
+if not isinstance(data, dict):
+    raise SystemExit('/etc/docker/daemon.json must be a JSON object')
 before = json.dumps(data, sort_keys=True)
 if data.get('log-driver', 'json-file') == 'json-file':
     data.setdefault('log-driver', 'json-file')
-    opts = data.setdefault('log-opts', {})
+    opts = data.get('log-opts')
+    if opts is None:
+        opts = data['log-opts'] = {}
+    elif not isinstance(opts, dict):
+        raise SystemExit('/etc/docker/daemon.json log-opts must be a JSON object')
     opts.setdefault('max-size', '10m')
     opts.setdefault('max-file', '3')
     if json.dumps(data, sort_keys=True) != before:

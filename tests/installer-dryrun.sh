@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-base=$(cd "$(dirname "$0")/.." && pwd)
+base=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 if [ "$(uname -s)" = Linux ] && [ -f /etc/os-release ]; then

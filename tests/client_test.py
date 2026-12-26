@@ -301,7 +301,9 @@ class ClientTest(unittest.TestCase):
         for bad_jid in ('short', 'G' * 32, '../' + 'a' * 29):
             with self.subTest(bad_jid=bad_jid):
                 self.route('POST', '/jobs', {'job_id': bad_jid}, 202)
-                self.error('run', 'true', '--no-wait', expected=6, code='bad_response')
+                value = self.error('run', 'true', '--no-wait', expected=6, code='bad_response')
+                self.assertTrue(value['write_sent'] and not value['retryable'])
+                self.assertRegex(value['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
 
         # Non-list artifacts field must not trigger a bogus download.
         self.route('POST', '/jobs', {'job_id': JID}, 202)
@@ -310,6 +312,70 @@ class ClientTest(unittest.TestCase):
         self.route('GET', f'/jobs/{JID}/log', b'ok\n')
         self.cli('run', 'true')
         self.assertFalse((self.tmp / f'fleet-run-artifacts-{JID}').exists())
+
+    def test_post_500_and_zero_size_request_timeouts_and_host_locale_edge_cases(self):
+        # HTTP 500 on POST /jobs must mark write_sent=True and require --key even when curl reports size_request=0.
+        self.route('POST', '/jobs', {}, 500)
+        value = self.error('run', 'true', expected=6, code='unavailable')
+        self.assertTrue(value['write_sent'] and not value['retryable'])
+        self.assertRegex(value['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
+        value_keyed = self.error('run', 'true', '--key', 'mine', expected=6, code='unavailable')
+        self.assertTrue(value_keyed['write_sent'] and value_keyed['retryable'])
+
+        # Multiple trailing slashes on --host normalize cleanly; UTF-8 JSON works under LC_ALL=C / PYTHONUTF8=0.
+        self.route('GET', '/health', {'ok': True})
+        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': 'succeeded', 'exit_code': 0,
+                                           'artifacts': ['caf\u00e9.txt']})
+        host_slashes = self.env['FLEET_GATEWAY_HOST'] + '///'
+        self.assertEqual(json.loads(self.cli('health', '--host', host_slashes).stdout), {'ok': True})
+        saved_lc = self.env.get('LC_ALL')
+        saved_utf8 = self.env.get('PYTHONUTF8')
+        self.env['LC_ALL'] = 'C'
+        self.env['PYTHONUTF8'] = '0'
+        try:
+            out = json.loads(self.cli('status', JID, '--json').stdout)
+            self.assertEqual(out['artifacts'], ['caf\u00e9.txt'])
+        finally:
+            if saved_lc is None:
+                self.env.pop('LC_ALL', None)
+            else:
+                self.env['LC_ALL'] = saved_lc
+            if saved_utf8 is None:
+                self.env.pop('PYTHONUTF8', None)
+            else:
+                self.env['PYTHONUTF8'] = saved_utf8
+
+        # macOS curl 8.7+ reports size_request=0 with nonzero size_upload / time_pretransfer on response timeout.
+        saved_path = self.env['PATH']
+        (self.tmp / 'bin').mkdir(exist_ok=True)
+        curl = self.tmp / 'bin/curl'
+        self.env['PATH'] = f"{self.tmp / 'bin'}:{saved_path}"
+        try:
+            curl.write_text('#!/bin/sh\nprintf "000 0 17 0.000336"; echo "curl: (28) Operation timed out" >&2; exit 28\n')
+            curl.chmod(0o755)
+            v_post = self.error('run', 'true', expected=8, code='request_timeout')
+            self.assertTrue(v_post['write_sent'] and not v_post['retryable'])
+            self.assertRegex(v_post['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
+
+            curl.write_text('#!/bin/sh\nprintf "000 0 0 0,000336"; echo "curl: (28) Operation timed out" >&2; exit 28\n')
+            v_get = self.error('health', expected=8, code='request_timeout')
+            self.assertTrue(v_get['retryable'] and not v_get['write_sent'])
+
+            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; echo "curl: (28) Connection timed out" >&2; exit 28\n')
+            v_conn = self.error('health', expected=6, code='transport')
+            self.assertTrue(v_conn['retryable'] and not v_conn['write_sent'])
+
+            # Non-standard curl stderr line 1 and empty stderr must never yield blank error messages.
+            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; echo "TLS cert rejected" >&2; exit 60\n')
+            v_tls = self.error('health', expected=6, code='transport')
+            self.assertIn('TLS cert rejected', v_tls['message'])
+            self.assertFalse(v_tls['retryable'])
+
+            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; exit 60\n')
+            v_empty = self.error('health', expected=6, code='transport')
+            self.assertIn('curl exit 60', v_empty['message'])
+        finally:
+            self.env['PATH'] = saved_path
 
 
 if __name__ == '__main__':

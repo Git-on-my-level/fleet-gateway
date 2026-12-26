@@ -37,19 +37,24 @@ import json, pathlib, shutil, sys
 root = pathlib.Path(sys.argv[1])
 if not root.is_absolute():
     raise SystemExit('refusing non-absolute WORKER_ROOT: ' + sys.argv[1])
-for record in (root / 'jobs').glob('*/job.json'):
-    if record.parent.is_symlink() or record.is_symlink():
-        continue
-    try:
-        job = json.loads(record.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        continue
-    if isinstance(job, dict) and job.get('job_id') == record.parent.name and job.get('job_type') == 'shell':
-        shutil.rmtree(record.parent)
-for name in ('idempotency.json', 'gateway.lock'):
-    (root / name).unlink(missing_ok=True)
+jobs = root / 'jobs'
+if not root.is_symlink() and not jobs.is_symlink() and jobs.is_dir():
+    for record in jobs.glob('*/job.json'):
+        if record.parent.is_symlink() or record.is_symlink():
+            continue
+        try:
+            job = json.loads(record.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if isinstance(job, dict) and job.get('job_id') == record.parent.name and job.get('job_type') == 'shell':
+            shutil.rmtree(record.parent)
+if not root.is_symlink():
+    for name in ('idempotency.json', 'idempotency.tmp', 'gateway.lock'):
+        target = root / name
+        if not target.is_symlink() and target.is_file():
+            target.unlink(missing_ok=True)
 audit = pathlib.Path(sys.argv[2])
-if audit.is_absolute():
+if audit.is_absolute() and not audit.is_symlink() and audit.is_file():
     audit.unlink(missing_ok=True)
 PY
 fi
