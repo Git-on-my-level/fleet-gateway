@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real Docker acceptance checks, with isolated gateway state."""
 import gzip
+import hashlib
 import http.client
 import json
 import os
@@ -26,7 +27,7 @@ ENV = {**os.environ, 'WORKER_ROOT': str(TMP / 'data'), 'FLEET_GATEWAY_AUDIT': st
        'FLEET_GATEWAY_QUEUE_CAPACITY': '1', 'FLEET_GATEWAY_HOST': HOST}
 LOG = (TMP / 'server.log').open('w')
 SERVER = None
-IDS = []
+OWNER_LABEL = 'fleet-gateway.owner=' + hashlib.sha256(str((TMP / 'data').resolve()).encode()).hexdigest()[:20]
 
 
 def request(method, path, body=None, expected=200):
@@ -51,9 +52,7 @@ def submit(script, timeout=60, key=None):
     body = {'script': script, 'timeout_seconds': timeout}
     if key:
         body['idempotency_key'] = key
-    jid = obj('POST', '/jobs', body, 202)['job_id']
-    IDS.append(jid)
-    return jid
+    return obj('POST', '/jobs', body, 202)['job_id']
 
 
 def wait(jid, state=None):
@@ -125,11 +124,13 @@ try:
         request('POST', '/jobs', {'prompt': 'do something'}, 400)
         request('POST', '/jobs', {'script': 'true', 'timeout_seconds': True}, 400)
         conn = http.client.HTTPConnection('127.0.0.1', PORT, timeout=15)
-        conn.putrequest('POST', '/jobs')
-        conn.putheader('Content-Length', str(1024**2 + 1))
-        conn.endheaders()
-        assert conn.getresponse().status == 413
-        conn.close()
+        try:
+            conn.putrequest('POST', '/jobs')
+            conn.putheader('Content-Length', str(1024**2 + 1))
+            conn.endheaders()
+            assert conn.getresponse().status == 413
+        finally:
+            conn.close()
         jid = submit('echo hello-from-fleet > work/hi.txt\necho log-from-fleet\nln -s /etc/passwd work/leak\nmkfifo work/pipe\nmkdir work/nested\necho nested > work/nested/file\nmkdir locked\necho locked > locked/f\nchmod 000 locked/f locked', key='dedupe-test')
         duplicate = submit('echo should-not-run', key='dedupe-test')
         assert duplicate == jid
@@ -247,10 +248,9 @@ try:
     print('ALL ' + MODE.upper() + ' CHECKS PASSED')
 finally:
     stop()
-    for jid in IDS:
-        result = subprocess.run(['docker','ps','-aq','--filter','label=fleet-gateway.job=' + jid], capture_output=True)
-        for cid in result.stdout.decode().split():
-            subprocess.run(['docker','rm','-f',cid], capture_output=True)
+    result = subprocess.run(['docker', 'ps', '-aq', '--filter', 'label=' + OWNER_LABEL], capture_output=True)
+    for cid in result.stdout.decode(errors='replace').split():
+        subprocess.run(['docker', 'rm', '-f', cid], capture_output=True)
     LOG.close()
     if sys.exc_info()[0]:
         print((TMP / 'server.log').read_text(), file=sys.stderr)

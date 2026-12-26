@@ -147,14 +147,14 @@ fi
 case "$verb" in
     run)
         [ -n "$arg" ] || fail 2 usage "missing script; usage: fleet-run run 'SCRIPT' [flags]" "$next"
-        case "$timeout" in *[!0-9]*|?????*) timeout=0 ;; esac
+        case "$timeout" in *[!0123456789]*|?????*) timeout=0 ;; esac
         timeout=$((10#$timeout))
         if [ "$timeout" -lt 1 ] || [ "$timeout" -gt 3600 ]; then
             fail 2 usage '--timeout must be an integer from 1 to 3600' "$next"
         fi ;;
     status|log|cancel)
         [ -n "$arg" ] || fail 2 usage "missing job ID; usage: fleet-run $verb JOB_ID" "$next"
-        case "$arg" in *[!a-f0-9]*) valid=0 ;; *) valid=${#arg} ;; esac
+        case "$arg" in *[!0123456789abcdef]*) valid=0 ;; *) valid=${#arg} ;; esac
         [ "$valid" -eq 32 ] || fail 2 usage "invalid job ID '$arg' (expected 32 hex characters)" "$next" ;;
     *) [ "$nargs" -eq 0 ] || fail 2 usage "unexpected argument '$arg'" "$next" ;;
 esac
@@ -183,10 +183,13 @@ fail_request() {
 request() {
     local method=$1 path=$2 output=$3 meta code bytes detail after rc=0
     shift 3
+    rm -f "$tmp/headers" "$tmp/curl" "$output"
     meta=$(curl --silent --show-error --connect-timeout 5 --max-time 40 -D "$tmp/headers" -o "$output" \
         -w '%{http_code} %{size_request}' -X "$method" "$host$path" "$@" 2>"$tmp/curl") || rc=$?
-    code=${meta%% *}; bytes=${meta##* }
-    case "$bytes" in ''|0|*[!0-9]*) bytes=0 ;; esac
+    code=; bytes=0
+    read -r code bytes _ <<< "$meta" || true
+    case "$bytes" in ''|*[!0123456789]*) bytes=0 ;; esac
+    case "$bytes" in *[!0]*) ;; *) bytes=0 ;; esac
     [ "$method" = GET ] || [ "$bytes" = 0 ] || sent=true
     if [ "$rc" -ne 0 ]; then
         detail=$(sed -n '1s/^curl: ([0-9]*) //p' "$tmp/curl")
@@ -202,9 +205,13 @@ request() {
     # These responses mean the gateway refused the write.
     case "$method:$code" in GET:*) ;; *:4??|*:503) sent=false ;; esac
     detail=$(python3 -c 'import json,sys
-d = json.load(open(sys.argv[1]))
+with open(sys.argv[1]) as f:
+    d = json.load(f)
 print(d.get("error", ""), *(k + "=false" for k, v in d.items() if v is False))' "$output" 2>/dev/null) || detail=
-    after=$(tr -d '\r' < "$tmp/headers" | sed -n 's/^[Rr]etry-[Aa]fter: *//p')
+    after=
+    if [ -f "$tmp/headers" ]; then
+        after=$(tr -d '\r' < "$tmp/headers" | sed -n 's/^[Rr]etry-[Aa]fter: *//p' | sed -n '1p')
+    fi
     detail="HTTP $code${after:+ (retry after ${after}s)} $detail"
     case "$code:$path" in
         400:*|413:*) next="fleet-run help $verb"; fail_request 2 rejected "$detail" false ;;
@@ -215,9 +222,18 @@ print(d.get("error", ""), *(k + "=false" for k, v in d.items() if v is False))' 
     esac
 }
 bad_response() { fail 6 bad_response 'unexpected response; is this a fleet gateway?' "$next"; }
-field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2" 2>/dev/null || bad_response; }
+field() {
+    python3 -c 'import json,sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+if not isinstance(d, dict) or sys.argv[2] not in d or isinstance(d[sys.argv[2]], (dict, list)):
+    sys.exit(1)
+print(d[sys.argv[2]])' "$1" "$2" 2>/dev/null || bad_response
+}
 emit() {
-    python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), separators=(",", ":")))' \
+    python3 -c 'import json,sys
+with open(sys.argv[1]) as f:
+    print(json.dumps(json.load(f), separators=(",", ":")))' \
         "$1" > "$tmp/out" 2>/dev/null || bad_response
     cat "$tmp/out"
 }
@@ -226,12 +242,16 @@ case "$verb" in
     health|whoami) request GET "/$verb" "$tmp/body"; emit "$tmp/body"; exit 0 ;;
     log) request GET "/jobs/$arg/log" "$tmp/body"
         if [ "$json" -eq 0 ]; then cat "$tmp/body"; exit 0; fi
-        truncated=0
-        if grep -qi '^x-log-truncated: true' "$tmp/headers"; then truncated=1; fi
-        python3 -c 'import json,sys
-log = open(sys.argv[1], "rb").read().decode("utf-8", "replace")
-print(json.dumps(dict(job_id=sys.argv[2], truncated=sys.argv[3] == "1", log=log), separators=(",", ":")))' \
-            "$tmp/body" "$arg" "$truncated"
+        python3 -c 'import json,os,sys
+hdrs = []
+if os.path.exists(sys.argv[3]):
+    with open(sys.argv[3], encoding="latin-1") as hf:
+        hdrs = hf.read().splitlines()
+trunc = any(h.split(":", 1)[0].strip().lower() == "x-log-truncated" and h.split(":", 1)[1].strip().lower() == "true" for h in hdrs if ":" in h)
+with open(sys.argv[1], "rb") as f:
+    log = f.read().decode("utf-8", "replace")
+print(json.dumps(dict(job_id=sys.argv[2], truncated=trunc, log=log), separators=(",", ":")))' \
+            "$tmp/body" "$arg" "$tmp/headers"
         exit 0 ;;
     cancel) request DELETE "/jobs/$arg" "$tmp/body"; emit "$tmp/body"; exit 0 ;;
     status) request GET "/jobs/$arg" "$tmp/body"
@@ -245,7 +265,7 @@ python3 -c 'import json,sys; print(json.dumps(dict(script=sys.argv[1],timeout_se
     "$arg" "$timeout" "$key" > "$tmp/request"
 request POST /jobs "$tmp/body" -H 'Content-Type: application/json' --data-binary "@$tmp/request"
 job_id=$(field "$tmp/body" job_id)
-case "$job_id" in *[!a-f0-9]*) bad_response ;; esac
+case "$job_id" in *[!0123456789abcdef]*) bad_response ;; esac
 [ "${#job_id}" -eq 32 ] || bad_response
 id=$job_id; sent=true; next="fleet-run status $id"
 if [ "$wait_job" -eq 0 ]; then
@@ -262,7 +282,10 @@ request GET "/jobs/$id/log" "$tmp/log"
 tail -n 30 "$tmp/log" >&2
 exit_code=$(field "$tmp/status" exit_code)
 echo "exit_code=$exit_code" >&2
-if python3 -c 'import json,sys; sys.exit("work.tar.gz" not in json.load(open(sys.argv[1]))["artifacts"])' "$tmp/status" 2>/dev/null; then
+if python3 -c 'import json,sys
+with open(sys.argv[1]) as f:
+    a = json.load(f).get("artifacts")
+sys.exit(not (isinstance(a, list) and "work.tar.gz" in a))' "$tmp/status" 2>/dev/null; then
     request GET "/jobs/$id/artifacts/work.tar.gz" "$tmp/work.tar.gz"
     refused=0
     # Validate the archive, paths AND member types before BSD/GNU tar extraction.
@@ -271,7 +294,7 @@ import pathlib, sys, tarfile
 with tarfile.open(sys.argv[1], 'r:gz') as archive:
     for item in archive:
         path = pathlib.PurePosixPath(item.name)
-        if not path.parts or path.is_absolute() or '..' in path.parts or not item.isfile():
+        if '\x00' in item.name or item.name.endswith('/') or not path.parts or path.is_absolute() or '..' in path.parts or not item.isfile():
             print('unsafe tar member: ' + ascii(item.name))
             sys.exit(1)
 PY
@@ -279,7 +302,7 @@ PY
     [ "$refused" -eq 0 ] || fail 4 artifact_refused "${reason:-invalid artifact archive}" "$next"
     destination="./fleet-run-artifacts-$id"
     mkdir "$destination" 2>/dev/null || fail 4 artifact_refused "cannot create $destination (already exists?)" "$next"
-    tar -xzf "$tmp/work.tar.gz" -C "$destination" 2>/dev/null || { rm -rf "$destination"; fail 4 artifact_refused 'artifact extraction failed' "$next"; }
+    tar -xzf "$tmp/work.tar.gz" -C "$destination" 2>/dev/null || { rm -rf "$destination" || true; fail 4 artifact_refused 'artifact extraction failed' "$next"; }
     echo "artifacts: $destination" >&2
 else
     echo "fleet-run: note: no artifacts published (put script outputs in /work/work/)" >&2
