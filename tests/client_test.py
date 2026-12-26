@@ -60,9 +60,9 @@ class ClientTest(unittest.TestCase):
     def route(self, method, path, data, code=200, **headers):
         self.server.routes[method, path] = (code, data, {k.replace('_', '-'): v for k, v in headers.items()})
 
-    def job(self, state='succeeded', artifacts=(), exit_code=0):
+    def job(self, state='succeeded', artifacts=()):
         self.route('POST', '/jobs', {'job_id': JID}, 202)
-        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': state, 'exit_code': exit_code,
+        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': state, 'exit_code': 0,
                                            'artifacts': list(artifacts)})
         self.route('GET', f'/jobs/{JID}/log', b'log "line"\n')
 

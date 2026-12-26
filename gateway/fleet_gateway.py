@@ -105,14 +105,14 @@ def health():
 
 def remove_container(job_id):
     """Absence is proven by a successful daemon listing, never a failed inspect."""
-    filt = f'{LABEL}={job_id}'
-    result = command(['docker', 'ps', '-aq', '--filter', f'label={filt}', '--filter', f'label={OWNER}'])
-    if result.returncode:
-        return False
+    ps = ['docker', 'ps', '-aq', '--filter', f'label={LABEL}={job_id}', '--filter', f'label={OWNER}']
+    result = command(ps)
+    if result.returncode or not result.stdout.strip():
+        return result.returncode == 0
     for cid in result.stdout.decode().split():
         command(['docker', 'kill', cid])
         command(['docker', 'rm', '-f', cid])
-    result = command(['docker', 'ps', '-aq', '--filter', f'label={filt}', '--filter', f'label={OWNER}'])
+    result = command(ps)
     return result.returncode == 0 and not result.stdout.strip()
 
 
@@ -167,7 +167,7 @@ def publish(job):
                 if name.startswith('.') or not stat.S_ISREG(source.lstat().st_mode):
                     skipped += 1
                     continue
-                relative = source.relative_to(base / 'scratch' / 'work').as_posix()
+                relative = source.relative_to(work).as_posix()
                 # Archive itself has a reserved public name.
                 if relative == 'work.tar.gz':
                     skipped += 1
@@ -293,10 +293,6 @@ def execute(job):
                 proc.wait()
         if reader:
             reader.join(timeout=10)
-        with CV:
-            if job.get('cancel_requested'):
-                state, reason = 'cancelled', 'cancelled'
-                job['execution_ok'] = False
         try:
             publish(job)
         except OSError as exc:
@@ -308,6 +304,7 @@ def execute(job):
         with CV:
             if job.get('cancel_requested'):
                 state, reason = 'cancelled', 'cancelled'
+                job['execution_ok'] = False
             finish(job, state, reason)
 
 

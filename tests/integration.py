@@ -71,14 +71,22 @@ def gone(jid):
     assert not result.stdout.strip(), result.stdout
 
 
-def start():
+def stop():
+    if SERVER and SERVER.poll() is None:
+        SERVER.terminate()
+        try: SERVER.wait(timeout=40)
+        except subprocess.TimeoutExpired: SERVER.kill(); SERVER.wait()
+
+
+def start(expected=200):
     global SERVER
+    stop()
     SERVER = subprocess.Popen([sys.executable, str(REPO / 'gateway/fleet_gateway.py')], env=ENV, stdout=LOG, stderr=LOG)
     for _ in range(100):
         try:
-            health = obj('GET', '/health')
-            assert health['ok']
-            return
+            health = obj('GET', '/health', expected=expected)
+            assert health['ok'] == (expected == 200)
+            return health
         except (OSError, AssertionError):
             if SERVER.poll() is not None:
                 raise AssertionError('gateway exited')
@@ -207,39 +215,20 @@ try:
         assert wait(submit('echo recovered'))['state'] == 'succeeded'
         print('PASS durable restart reconciliation, no replay, orphan cleanup and persistent dedupe')
         # Validate outage admission without stopping the shared host daemon.
-        SERVER.terminate(); SERVER.wait(timeout=40)
         ENV['FLEET_GATEWAY_IMAGE'] = 'fleet-gateway-image-that-does-not-exist:1'
-        SERVER = subprocess.Popen([sys.executable, str(REPO / 'gateway/fleet_gateway.py')], env=ENV, stdout=LOG, stderr=LOG)
-        for _ in range(100):
-            try:
-                bad = obj('GET', '/health', expected=503)
-                break
-            except OSError: time.sleep(.1)
+        bad = start(503)
         assert bad['docker_ok'] and not bad['image_ok']
         request('POST', '/jobs', {'script':'true'}, 503)
-        SERVER.terminate(); SERVER.wait(timeout=40)
         ENV['FLEET_GATEWAY_IMAGE'] = 'fleet-gateway-worker:1'
         ENV['DOCKER_HOST'] = 'unix://' + str(TMP / 'missing-docker.sock')
-        SERVER = subprocess.Popen([sys.executable, str(REPO / 'gateway/fleet_gateway.py')], env=ENV, stdout=LOG, stderr=LOG)
-        for _ in range(100):
-            try:
-                bad = obj('GET', '/health', expected=503)
-                break
-            except OSError: time.sleep(.1)
+        bad = start(503)
         assert not bad['docker_ok']
         request('POST', '/jobs', {'script':'true'}, 503)
-        SERVER.terminate(); SERVER.wait(timeout=40)
         ENV.pop('DOCKER_HOST')
         ENV['FLEET_GATEWAY_DISK_RESERVE'] = str(2**62)
-        SERVER = subprocess.Popen([sys.executable, str(REPO / 'gateway/fleet_gateway.py')], env=ENV, stdout=LOG, stderr=LOG)
-        for _ in range(100):
-            try:
-                bad = obj('GET', '/health', expected=503)
-                break
-            except OSError: time.sleep(.1)
+        bad = start(503)
         assert bad['docker_ok'] and bad['image_ok'] and not bad['ok']
         request('POST', '/jobs', {'script':'true'}, 503)
-        SERVER.terminate(); SERVER.wait(timeout=40)
         ENV.pop('FLEET_GATEWAY_DISK_RESERVE')
         ENV['FLEET_GATEWAY_RETENTION_SECONDS'] = '2'
         start()
@@ -257,10 +246,7 @@ try:
         print('PASS missing-image/daemon/disk 503, completion-age janitor, dedupe outlives artifacts')
     print('ALL ' + MODE.upper() + ' CHECKS PASSED')
 finally:
-    if SERVER and SERVER.poll() is None:
-        SERVER.terminate()
-        try: SERVER.wait(timeout=40)
-        except subprocess.TimeoutExpired: SERVER.kill(); SERVER.wait()
+    stop()
     for jid in IDS:
         result = subprocess.run(['docker','ps','-aq','--filter','label=fleet-gateway.job=' + jid], capture_output=True)
         for cid in result.stdout.decode().split():
@@ -270,4 +256,9 @@ finally:
         print((TMP / 'server.log').read_text(), file=sys.stderr)
         print('Failure evidence: ' + str(TMP), file=sys.stderr)
     else:
-        shutil.rmtree(TMP)
+        try:
+            shutil.rmtree(TMP)
+        except PermissionError:
+            subprocess.run(['docker', 'run', '--rm', '-v', f'{TMP / "data/jobs"}:/jobs', 'fleet-gateway-worker:1',
+                            'bash', '-c', 'shopt -s dotglob nullglob; rm -rf /jobs/*/scratch/*'], capture_output=True)
+            shutil.rmtree(TMP)

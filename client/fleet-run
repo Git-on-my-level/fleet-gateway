@@ -82,7 +82,7 @@ HELP
     esac
 }
 
-json=0; sent=false; tmp=
+json=0; sent=false
 # Reduce text to a bounded, printable ASCII string that is safe inside JSON.
 clean() { printf '%s' "$1" | LC_ALL=C tr -c ' -~' '?' | tr '"\\' "'/" | cut -c "1-$2"; }
 # fail EXIT CODE MESSAGE NEXT [RETRYABLE]: one stderr line, at most 300 bytes.

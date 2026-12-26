@@ -84,7 +84,6 @@ if data.get('log-driver', 'json-file') == 'json-file':
     opts.setdefault('max-file', '3')
     tmp = p.with_suffix('.json.fleet-gateway.tmp')
     tmp.write_text(json.dumps(data, indent=2) + '\n'); os.replace(tmp,p)
-    pathlib.Path('/etc/fleet-gateway/docker-log-defaults-added').touch()
     print('Added daemon log defaults; effective after the next operator-scheduled Docker restart.')
 PY
 audit_path=$(sed -n 's/^FLEET_GATEWAY_AUDIT=//p' "$config")
