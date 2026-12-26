@@ -134,6 +134,9 @@ class ClientTest(unittest.TestCase):
 
     def test_config(self):
         self.error('health', '--host', 'http://[bad', expected=3, code='invalid_config')
+        value = self.error('run', 'true', '--host', 'http://[bad', expected=3, code='invalid_config')
+        self.assertFalse(value['write_sent'])
+        self.assertEqual(value['next'], 'fleet-run health --host http://NODE:9494')
         del self.env['FLEET_GATEWAY_HOST']
         self.error('health', expected=3, code='missing_config')
 
@@ -217,7 +220,15 @@ class ClientTest(unittest.TestCase):
     def test_artifacts(self):
         self.job(artifacts=['work.tar.gz'])
         path = f'/jobs/{JID}/artifacts/work.tar.gz'
-        for data, message in ((archive('../evil'), 'unsafe tar member'), (b'junk', 'invalid artifact')):
+        conflict = io.BytesIO()
+        with tarfile.open(fileobj=conflict, mode='w:gz') as tar:
+            for member in ('a', 'a/b'):
+                item = tarfile.TarInfo(member)
+                item.size = 2
+                tar.addfile(item, io.BytesIO(b'hi'))
+        for data, message in ((archive('../evil'), 'unsafe tar member'), (archive(''), 'unsafe tar member'),
+                              (archive('.'), 'unsafe tar member'), (b'junk', 'invalid artifact'),
+                              (conflict.getvalue(), 'artifact extraction failed')):
             self.route('GET', path, data)
             self.assertIn(message, self.error('run', 'true', expected=4, code='artifact_refused')['message'])
         self.assertEqual(list(self.tmp.iterdir()), [])

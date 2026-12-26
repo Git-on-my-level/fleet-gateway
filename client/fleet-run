@@ -186,6 +186,7 @@ request() {
     meta=$(curl --silent --show-error --connect-timeout 5 --max-time 40 -D "$tmp/headers" -o "$output" \
         -w '%{http_code} %{size_request}' -X "$method" "$host$path" "$@" 2>"$tmp/curl") || rc=$?
     code=${meta%% *}; bytes=${meta##* }
+    case "$bytes" in ''|0|*[!0-9]*) bytes=0 ;; esac
     [ "$method" = GET ] || [ "$bytes" = 0 ] || sent=true
     if [ "$rc" -ne 0 ]; then
         detail=$(sed -n '1s/^curl: ([0-9]*) //p' "$tmp/curl")
@@ -270,7 +271,7 @@ import pathlib, sys, tarfile
 with tarfile.open(sys.argv[1], 'r:gz') as archive:
     for item in archive:
         path = pathlib.PurePosixPath(item.name)
-        if path.is_absolute() or '..' in path.parts or not item.isfile():
+        if not path.parts or path.is_absolute() or '..' in path.parts or not item.isfile():
             print('unsafe tar member: ' + ascii(item.name))
             sys.exit(1)
 PY
@@ -278,7 +279,7 @@ PY
     [ "$refused" -eq 0 ] || fail 4 artifact_refused "${reason:-invalid artifact archive}" "$next"
     destination="./fleet-run-artifacts-$id"
     mkdir "$destination" 2>/dev/null || fail 4 artifact_refused "cannot create $destination (already exists?)" "$next"
-    tar -xzf "$tmp/work.tar.gz" -C "$destination" 2>/dev/null || fail 4 artifact_refused 'artifact extraction failed' "$next"
+    tar -xzf "$tmp/work.tar.gz" -C "$destination" 2>/dev/null || { rm -rf "$destination"; fail 4 artifact_refused 'artifact extraction failed' "$next"; }
     echo "artifacts: $destination" >&2
 else
     echo "fleet-run: note: no artifacts published (put script outputs in /work/work/)" >&2
