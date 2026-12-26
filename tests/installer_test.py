@@ -87,6 +87,32 @@ class InstallerCliTest(unittest.TestCase):
                                      capture_output=True, text=True, timeout=15)
             self.assertNotEqual(res_inj.returncode, 0)
 
+            # Unspecified 0.0.0.0 bind host, malformed lines, empty image, and root/.. paths are rejected.
+            res_unspec = subprocess.run([sys.executable, '-c', cfg_py, str(cand), '0.0.0.0'],
+                                        capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_unspec.returncode, 0)
+
+            for label, mutated in (
+                ('bind_0000', example.replace('FLEET_GATEWAY_BIND_HOST=', 'FLEET_GATEWAY_BIND_HOST=0.0.0.0')),
+                ('malformed', example + 'BAD_LINE_WITHOUT_EQUALS\n'),
+                ('empty_img', example.replace('FLEET_GATEWAY_IMAGE=fleet-gateway-worker:1', 'FLEET_GATEWAY_IMAGE=')),
+                ('root_slash', example.replace('WORKER_ROOT=/var/lib/fleet-gateway', 'WORKER_ROOT=/')),
+                ('root_dotdot', example.replace('WORKER_ROOT=/var/lib/fleet-gateway', 'WORKER_ROOT=/var/../tmp')),
+                ('audit_slash', example.replace('/var/log/fleet-gateway/runs.jsonl', '/')),
+                ('audit_trailing', example.replace('/var/log/fleet-gateway/runs.jsonl', '/var/log/fleet-gateway/')),
+                ('audit_dotdot', example.replace('/var/log/fleet-gateway/runs.jsonl', '/var/log/../runs.jsonl')),
+                ('audit_glob_star', example.replace('/var/log/fleet-gateway/runs.jsonl', '/var/log/a*b.jsonl')),
+                ('audit_glob_qmark', example.replace('/var/log/fleet-gateway/runs.jsonl', '/var/log/a?b.jsonl')),
+                ('audit_glob_bracket', example.replace('/var/log/fleet-gateway/runs.jsonl', '/var/log/a[0].jsonl')),
+                ('audit_ctrl', example.replace('/var/log/fleet-gateway/runs.jsonl', '/var/log/a\x07b.jsonl')),
+            ):
+                with self.subTest(label=label):
+                    cand.write_text(mutated, encoding='utf-8')
+                    bind_arg = '' if label == 'bind_0000' else '100.64.0.1'
+                    res_mut = subprocess.run([sys.executable, '-c', cfg_py, str(cand), bind_arg],
+                                             capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(res_mut.returncode, 0, label)
+
             # Unsafe logrotate characters in FLEET_GATEWAY_AUDIT are rejected.
             for bad_audit in ('/var/log/a"b.jsonl', '/var/log/a b.jsonl', '/var/log/a{b}.jsonl', '/var/log/a\\b.jsonl'):
                 with self.subTest(bad_audit=bad_audit):
@@ -95,7 +121,7 @@ class InstallerCliTest(unittest.TestCase):
                                              capture_output=True, text=True, timeout=15)
                     self.assertNotEqual(res_bad.returncode, 0, bad_audit)
 
-            # daemon.json updater handles log-opts: null, idempotent re-runs, and rejects non-object JSON.
+            # daemon.json updater handles log-opts: null, idempotent re-runs, rejects non-object JSON and tmp symlink.
             daemon = tmp / 'daemon.json'
             patched = daemon_py.replace("'/etc/docker/daemon.json'", repr(str(daemon)))
             daemon.write_text('{"log-driver": "json-file", "log-opts": null}\n', encoding='utf-8')
@@ -112,6 +138,16 @@ class InstallerCliTest(unittest.TestCase):
             r3 = subprocess.run([sys.executable, '-c', patched], capture_output=True, text=True, timeout=15)
             self.assertNotEqual(r3.returncode, 0)
 
+            outside_daemon = tmp / 'outside_daemon.json'
+            outside_daemon.write_text('keep', encoding='utf-8')
+            daemon.write_text('{}\n', encoding='utf-8')
+            daemon_tmp = daemon.with_suffix('.json.fleet-gateway.tmp')
+            daemon_tmp.symlink_to(outside_daemon)
+            r4 = subprocess.run([sys.executable, '-c', patched], capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(r4.returncode, 0)
+            self.assertEqual(outside_daemon.read_text(encoding='utf-8'), 'keep')
+            self.assertTrue(daemon_tmp.is_symlink())
+
     def test_uninstall_purge_skips_symlinks_and_directories(self):
         (purge_py,) = self._extract_py_blocks(UNINSTALL)
         with tempfile.TemporaryDirectory(prefix='fg-uninst-') as td:
@@ -124,10 +160,20 @@ class InstallerCliTest(unittest.TestCase):
 
             jobs = root / 'jobs'
             valid_jid = 'a' * 32
-            (jobs / valid_jid).mkdir(parents=True)
+            (jobs / valid_jid / 'scratch' / 'locked').mkdir(parents=True)
+            (jobs / valid_jid / 'scratch' / 'locked' / 'f.txt').write_text('x', encoding='utf-8')
+            (jobs / valid_jid / 'scratch' / 'locked').chmod(0o000)
             (jobs / valid_jid / 'job.json').write_text(
                 json.dumps({'job_id': valid_jid, 'job_type': 'shell'}), encoding='utf-8'
             )
+            non_hex = jobs / 'not-a-32-hex-job-id'
+            non_hex.mkdir()
+            (non_hex / 'job.json').write_text(
+                json.dumps({'job_id': 'not-a-32-hex-job-id', 'job_type': 'shell'}), encoding='utf-8'
+            )
+            fifo_job = jobs / ('c' * 32)
+            fifo_job.mkdir()
+            os.mkfifo(fifo_job / 'job.json')
             (jobs / ('b' * 32)).symlink_to(outside)
             (root / 'idempotency.json').write_text('{}', encoding='utf-8')
             (root / 'idempotency.tmp').write_text('{}', encoding='utf-8')
@@ -139,19 +185,34 @@ class InstallerCliTest(unittest.TestCase):
                                  capture_output=True, text=True, timeout=15)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertFalse((jobs / valid_jid).exists())
+            self.assertTrue(non_hex.exists())
+            self.assertTrue(fifo_job.exists())
             self.assertTrue(outside.exists() and secret.exists())
             self.assertFalse((root / 'idempotency.json').exists())
             self.assertFalse((root / 'idempotency.tmp').exists())
             self.assertTrue((root / 'gateway.lock').is_symlink())
             self.assertTrue(audit_dir.is_dir())
 
-            # Regular audit file is removed; symlinked audit is preserved.
+            # Unsafe root paths (/ or ..) are refused.
+            for bad_root in ('/', str(tmp / 'a' / '..' / 'root')):
+                res_bad_root = subprocess.run([sys.executable, '-c', purge_py, bad_root, str(audit_dir)],
+                                              capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(res_bad_root.returncode, 0, bad_root)
+
+            # Regular audit file is removed; symlinked or .. audit is preserved.
             audit_file = tmp / 'runs.jsonl'
             audit_file.write_text('{}\n', encoding='utf-8')
             res2 = subprocess.run([sys.executable, '-c', purge_py, str(root), str(audit_file)],
                                   capture_output=True, text=True, timeout=15)
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertFalse(audit_file.exists())
+
+            audit_dotdot = tmp / 'keep_dotdot.jsonl'
+            audit_dotdot.write_text('{}\n', encoding='utf-8')
+            res_dd = subprocess.run([sys.executable, '-c', purge_py, str(root), str(tmp / 'sub' / '..' / 'keep_dotdot.jsonl')],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(res_dd.returncode, 0, res_dd.stderr)
+            self.assertTrue(audit_dotdot.exists())
 
             audit_link = tmp / 'runs-link.jsonl'
             audit_link.symlink_to(secret)

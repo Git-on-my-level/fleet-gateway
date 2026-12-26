@@ -33,7 +33,7 @@ free=$(df -Pk /var | awk 'NR==2 {print $4}')
 [ "$free" -ge 2097152 ] || refuse 'less than 2 GiB free'
 command -v tailscale >/dev/null || echo 'Warning: tailscale unavailable; explicit --bind required on first install.' >&2
 config=/etc/fleet-gateway/config.env
-if [ ! -f "$config" ] && [ -z "$bind" ]; then bind=$(tailscale ip -4 2>/dev/null || true); fi
+if [ ! -f "$config" ] && [ -z "$bind" ]; then bind=$({ tailscale ip -4 2>/dev/null || true; } | awk 'NR==1 {print $1}'); fi
 if [ ! -f "$config" ] && [ -z "$bind" ]; then refuse 'no Tailscale IPv4 (fail closed); pass --bind'; fi
 need_docker=0
 if ! command -v docker >/dev/null; then
@@ -45,13 +45,16 @@ else
 fi
 # Validate a complete candidate before replacing any gateway configuration.
 candidate=$(mktemp)
-trap 'rm -f "$candidate"' EXIT
+logrotate_tmp=
+trap 'rm -f "$candidate" ${logrotate_tmp:+"$logrotate_tmp"}' EXIT
 if [ -f "$config" ]; then cp "$config" "$candidate"; else cp "$base/config.env.example" "$candidate"; fi
-python3 - "$candidate" "$bind" <<'PY'
+python3 -X utf8 - "$candidate" "$bind" <<'PY'
 import ipaddress, pathlib, sys
 p = pathlib.Path(sys.argv[1]); lines = p.read_text(encoding='utf-8').splitlines()
 if sys.argv[2]:
-    ipaddress.IPv4Address(sys.argv[2])
+    addr = ipaddress.IPv4Address(sys.argv[2])
+    if addr.is_unspecified:
+        raise SystemExit('FLEET_GATEWAY_BIND_HOST must not be 0.0.0.0')
     if any(line.startswith('FLEET_GATEWAY_BIND_HOST=') for line in lines):
         lines = ['FLEET_GATEWAY_BIND_HOST=' + sys.argv[2] if line.startswith('FLEET_GATEWAY_BIND_HOST=') else line for line in lines]
     else:
@@ -60,16 +63,25 @@ text = '\n'.join(lines) + '\n'
 values = {}
 for line in lines:
     if not line.strip() or line.lstrip().startswith('#'): continue
+    if '=' not in line: raise SystemExit('malformed config line: ' + line)
     key, value = line.split('=', 1)
     if key in values: raise SystemExit('duplicate config key: ' + key)
     values[key] = value
-ipaddress.IPv4Address(values['FLEET_GATEWAY_BIND_HOST'])
+addr = ipaddress.IPv4Address(values['FLEET_GATEWAY_BIND_HOST'])
+if addr.is_unspecified:
+    raise SystemExit('FLEET_GATEWAY_BIND_HOST must not be 0.0.0.0')
+if not values.get('FLEET_GATEWAY_IMAGE', '').strip():
+    raise SystemExit('FLEET_GATEWAY_IMAGE must not be empty')
 for key, low, high in [('FLEET_GATEWAY_PORT',1,65535),('FLEET_GATEWAY_QUEUE_CAPACITY',1,100000),('FLEET_GATEWAY_DISK_RESERVE',0,2**63),('FLEET_GATEWAY_RETENTION_SECONDS',1,2**31)]:
     if not low <= int(values[key]) <= high: raise SystemExit('invalid ' + key)
 for key in ('WORKER_ROOT', 'FLEET_GATEWAY_AUDIT'):
-    if not pathlib.Path(values[key]).is_absolute(): raise SystemExit(key + ' must be absolute')
-if any(ch in values['FLEET_GATEWAY_AUDIT'] for ch in ('"', '\\', '{', '}', '\n', '\r')) or any(ch.isspace() for ch in values['FLEET_GATEWAY_AUDIT']):
-    raise SystemExit('FLEET_GATEWAY_AUDIT must not contain quotes, backslashes, braces, or whitespace')
+    raw = values[key]
+    val_path = pathlib.Path(raw)
+    if not val_path.is_absolute() or val_path == pathlib.Path('/') or '..' in val_path.parts:
+        raise SystemExit(key + ' must be a non-root absolute path without ..')
+audit_raw = values['FLEET_GATEWAY_AUDIT']
+if audit_raw.endswith('/') or any(ch in audit_raw for ch in ('"', '\\', '{', '}', '*', '?', '[', ']')) or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in audit_raw):
+    raise SystemExit('FLEET_GATEWAY_AUDIT contains unsafe path or logrotate characters')
 p.write_text(text, encoding='utf-8')
 PY
 if [ "$preflight" -eq 1 ]; then echo 'Preflight passed. Plan: build image, install gateway/unit/config/logrotate, enable service.'; exit 0; fi
@@ -88,8 +100,8 @@ mv /etc/fleet-gateway/config.env.new "$config"
 install -m 755 "$base/client/fleet-run" /usr/local/bin/fleet-run
 # Preserve operator daemon settings; defaults apply to subsequently created containers.
 install -d /etc/docker
-python3 - <<'PY'
-import json, os, pathlib
+python3 -X utf8 - <<'PY'
+import json, os, pathlib, stat
 p = pathlib.Path('/etc/docker/daemon.json')
 raw = p.read_text(encoding='utf-8').strip() if p.exists() else ''
 data = json.loads(raw) if raw else {}
@@ -107,16 +119,31 @@ if data.get('log-driver', 'json-file') == 'json-file':
     opts.setdefault('max-file', '3')
     if json.dumps(data, sort_keys=True) != before:
         tmp = p.with_suffix('.json.fleet-gateway.tmp')
+        opened = False
         try:
-            tmp.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError('daemon.json temp file must be a regular file')
+                out = os.fdopen(fd, 'w', encoding='utf-8')
+            except BaseException:
+                os.close(fd)
+                raise
+            opened = True
+            with out:
+                out.write(json.dumps(data, indent=2) + '\n')
+                out.flush()
+                os.fsync(out.fileno())
             os.replace(tmp, p)
         except BaseException:
-            tmp.unlink(missing_ok=True)
+            if opened:
+                tmp.unlink(missing_ok=True)
             raise
         print('Added daemon log defaults; effective after the next operator-scheduled Docker restart.')
 PY
 audit_path=$(sed -n 's/^FLEET_GATEWAY_AUDIT=//p' "$config")
-cat > /etc/logrotate.d/fleet-gateway <<EOF
+logrotate_tmp=$(mktemp)
+cat > "$logrotate_tmp" <<EOF
 "$audit_path" {
     daily
     rotate 7
@@ -126,6 +153,8 @@ cat > /etc/logrotate.d/fleet-gateway <<EOF
     copytruncate
 }
 EOF
+install -m 644 "$logrotate_tmp" /etc/logrotate.d/fleet-gateway.new
+mv /etc/logrotate.d/fleet-gateway.new /etc/logrotate.d/fleet-gateway
 if [ "$lockdown" -eq 1 ]; then
     if ! command -v nft >/dev/null; then
         apt-get update

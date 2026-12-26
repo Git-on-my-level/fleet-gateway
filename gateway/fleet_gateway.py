@@ -30,7 +30,7 @@ RETENTION = int(os.environ.get('FLEET_GATEWAY_RETENTION_SECONDS', '3600'))
 LOG_CAP = 8 * 1024**2
 TAR_CAP = 512 * 1024**2
 LABEL = 'fleet-gateway.job'
-OWNER = 'fleet-gateway.owner=' + hashlib.sha256(str(ROOT).encode()).hexdigest()[:20]
+OWNER = 'fleet-gateway.owner=' + hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:20]
 CV = threading.Condition(threading.RLock())
 AUDIT_LOCK = threading.Lock()
 JOBS = {}
@@ -54,20 +54,31 @@ class PostReplaceSyncError(OSError):
 
 def atomic(path, value):
     tmp = path.with_suffix('.tmp')
+    opened = False
     try:
-        with tmp.open('w', encoding='utf-8') as out:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f'refusing non-regular temp file: {tmp}')
+            out = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        opened = True
+        with out:
             json.dump(value, out)
             out.flush()
             os.fsync(out.fileno())
         os.replace(tmp, path)
     except BaseException:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if opened:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
     try:
-        fd = os.open(path.parent, os.O_RDONLY)
+        fd = os.open(path.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
         try:
             os.fsync(fd)
         finally:
@@ -82,11 +93,12 @@ def _rmtree(path):
     except FileNotFoundError:
         return
     except OSError:
-        if not os.path.islink(path):
-            try:
-                os.chmod(path, 0o700)
-            except OSError:
-                pass
+        if os.path.islink(path):
+            return
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
         for parent, dirs, _files in os.walk(path, followlinks=False):
             for name in dirs:
                 child = os.path.join(parent, name)
@@ -110,7 +122,15 @@ def audit(event, job):
     try:
         with AUDIT_LOCK:
             AUDIT.parent.mkdir(parents=True, exist_ok=True)
-            with AUDIT.open('a', encoding='utf-8') as out:
+            fd = os.open(AUDIT, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError('audit path must be a regular file')
+                out = os.fdopen(fd, 'a', encoding='utf-8')
+            except BaseException:
+                os.close(fd)
+                raise
+            with out:
                 out.write(json.dumps({'ts': time.time(), 'event': event,
                                       'job_id': job['job_id'], 'state': job['state'],
                                       'caller': job['caller'], 'reason': job.get('reason')}) + '\n')
@@ -207,6 +227,15 @@ def publish(job):
     def _raise(exc):
         raise exc
 
+    def _normalize_tarinfo(info):
+        info.uid = 0
+        info.gid = 0
+        info.uname = ''
+        info.gname = ''
+        info.mode = 0o444
+        return info
+
+    tar_tmp_opened = False
     try:
         dest.mkdir()
         work = base / 'scratch' / 'work'
@@ -216,7 +245,7 @@ def publish(job):
             kept = []
             for name in dirs:
                 path = Path(parent) / name
-                if name.startswith('.') or path.is_symlink():
+                if name.startswith('.') or path.is_symlink() or (parent == str(work) and name == 'work.tar.gz'):
                     skipped += 1
                 else:
                     kept.append(name)
@@ -255,20 +284,30 @@ def publish(job):
                             out.write(chunk)
                 target.chmod(0o444)
                 manifest[relative] = 'published/' + relative
-        with gzip.open(base / 'work.tar.gz.tmp', 'wb') as gz:
-            with tarfile.open(fileobj=LimitedWriter(gz), mode='w|', format=tarfile.PAX_FORMAT) as archive:
-                for name in sorted(manifest):
-                    archive.add(base / manifest[name], arcname=name, recursive=False)
-        os.replace(base / 'work.tar.gz.tmp', base / 'work.tar.gz')
+        tar_tmp = base / 'work.tar.gz.tmp'
+        tfd = os.open(tar_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            tar_fh = os.fdopen(tfd, 'wb')
+        except BaseException:
+            os.close(tfd)
+            raise
+        tar_tmp_opened = True
+        with tar_fh:
+            with gzip.GzipFile(filename='', mode='wb', fileobj=tar_fh) as gz:
+                with tarfile.open(fileobj=LimitedWriter(gz), mode='w|', format=tarfile.PAX_FORMAT, encoding='utf-8') as archive:
+                    for name in sorted(manifest):
+                        archive.add(base / manifest[name], arcname=name, recursive=False, filter=_normalize_tarinfo)
+        os.replace(tar_tmp, base / 'work.tar.gz')
         manifest['work.tar.gz'] = 'work.tar.gz'
         with CV:
             job.update(manifest=manifest, artifacts=sorted(manifest), published_ok=True)
     except (OSError, OverflowError, tarfile.TarError, UnicodeError) as exc:
         _rmtree(dest)
-        try:
-            (base / 'work.tar.gz.tmp').unlink(missing_ok=True)
-        except OSError:
-            pass
+        if tar_tmp_opened:
+            try:
+                (base / 'work.tar.gz.tmp').unlink(missing_ok=True)
+            except OSError:
+                pass
         with CV:
             job['artifacts_truncated'] = isinstance(exc, OverflowError)
             job['publication_error'] = {'code': 'artifact_limit' if isinstance(exc, OverflowError) else 'storage_error', 'detail': str(exc)}
@@ -492,12 +531,11 @@ def janitor():
 def _replay_or_stopping(key):
     if key:
         with CV:
-            existing = KEYS[key]['job_id'] if key in KEYS and KEYS[key]['expires_at'] > time.time() else None
-            stopping = STOP.is_set()
-        if existing:
-            return (202, {'job_id': existing}, None)
-        if stopping:
-            return (503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
+            entry = KEYS.get(key)
+            if entry and entry['expires_at'] > time.time():
+                return (202, {'job_id': entry['job_id']}, None)
+            if STOP.is_set():
+                return (503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
     elif STOP.is_set():
         return (503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
     return None
@@ -527,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
             lengths = self.headers.get_all('Content-Length', [])
             if len(lengths) != 1:
                 raise ValueError('one Content-Length required')
-            raw_len = lengths[0].strip()
+            raw_len = lengths[0].strip(' \t')
             if not raw_len.isascii() or not raw_len.isdigit():
                 raise ValueError('invalid Content-Length')
             trimmed = raw_len.lstrip('0') or '0'
@@ -536,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(trimmed)
             if length > 1024**2:
                 return self.send(413, {'error': 'body_too_large'})
-            if length <= 0:
+            if length == 0:
                 raise ValueError('empty body')
             body = self.rfile.read(length)
             if len(body) != length:
@@ -637,9 +675,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(503, payload, {'Retry-After': '5'})
             return self.send(200 if status['ok'] else 503, status)
         if parsed.path == '/whoami':
+            identity = None if STOP.is_set() else whois(self.client_address[0])
             if STOP.is_set():
                 return self.send(503, {'error': 'gateway_shutting_down'}, {'Retry-After': '5'})
-            return self.send(200, {'caller_ip': self.client_address[0], 'tailscale': whois(self.client_address[0])})
+            return self.send(200, {'caller_ip': self.client_address[0], 'tailscale': identity})
         parts = parsed.path.split('/')
         err = snapshot = inp = None
         offset = limit = 0
@@ -756,6 +795,31 @@ class Handler(BaseHTTPRequestHandler):
         self.send(*resp)
 
 
+def _is_job_id(name):
+    return len(name) == 32 and all(c in '0123456789abcdef' for c in name)
+
+
+def _read_json_reg(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f'not a regular file: {path}')
+        inp = os.fdopen(fd, 'r', encoding='utf-8')
+    except BaseException:
+        os.close(fd)
+        raise
+    with inp:
+        return json.load(inp)
+
+
+def _unlink_regular(path):
+    try:
+        if not path.is_symlink() and path.is_file():
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _root_is_symlink():
     if ROOT.is_symlink():
         return True
@@ -766,32 +830,37 @@ def _root_is_symlink():
 
 
 def load_state():
+    if _root_is_symlink():
+        return
     now = time.time()
+    _unlink_regular(ROOT / 'idempotency.tmp')
     try:
-        (ROOT / 'idempotency.tmp').unlink(missing_ok=True)
-    except OSError:
-        pass
-    if (ROOT / 'idempotency.json').exists():
-        KEYS.update(json.loads((ROOT / 'idempotency.json').read_text(encoding='utf-8')))
+        loaded_keys = _read_json_reg(ROOT / 'idempotency.json')
+    except FileNotFoundError:
+        loaded_keys = None
+    if loaded_keys is not None:
+        if not isinstance(loaded_keys, dict):
+            raise ValueError('idempotency.json must be a JSON object')
+        KEYS.update(loaded_keys)
     keys_changed = False
     jobs_dir = ROOT / 'jobs'
-    if not _root_is_symlink() and not jobs_dir.is_symlink() and jobs_dir.is_dir():
+    if not jobs_dir.is_symlink() and jobs_dir.is_dir():
         for entry in jobs_dir.iterdir():
-            if entry.is_symlink() or not entry.is_dir():
+            if entry.is_symlink() or not entry.is_dir() or not _is_job_id(entry.name):
                 continue
             path = entry / 'job.json'
-            if path.is_symlink():
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                _rmtree(entry)
                 continue
-            if not path.exists():
-                if len(entry.name) == 32 and all(c in '0123456789abcdef' for c in entry.name):
-                    _rmtree(entry)
+            if not stat.S_ISREG(st.st_mode):
                 continue
             for tmp_name in ('job.tmp', 'work.tar.gz.tmp'):
-                try:
-                    (entry / tmp_name).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            job = json.loads(path.read_text(encoding='utf-8'))
+                _unlink_regular(entry / tmp_name)
+            job = _read_json_reg(path)
+            if not isinstance(job, dict) or job.get('job_id') != entry.name:
+                continue
             JOBS[job['job_id']] = job
             key = job.get('idempotency_key')
             if key:
@@ -818,15 +887,30 @@ def main():
         sys.exit('Invalid port, queue, reserve, or retention configuration')
     if _root_is_symlink() or (ROOT / 'jobs').is_symlink():
         sys.exit('WORKER_ROOT and WORKER_ROOT/jobs must not be symlinks')
+    try:
+        audit_st = AUDIT.lstat()
+    except FileNotFoundError:
+        audit_st = None
+    if audit_st is not None and not stat.S_ISREG(audit_st.st_mode):
+        sys.exit('FLEET_GATEWAY_AUDIT must be a regular file, not a symlink or special file')
     (ROOT / 'jobs').mkdir(parents=True, exist_ok=True)
     # Single process owns a root; prevents a second gateway reconciling live work.
     import fcntl
-    lock = (ROOT / 'gateway.lock').open('a', encoding='utf-8')
+    lock_path = ROOT / 'gateway.lock'
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        sys.exit(f'Cannot open {lock_path}: {exc}')
+    try:
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            sys.exit('gateway.lock must be a regular file')
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        lock.close()
+        os.close(lock_fd)
         sys.exit('Another fleet-gateway instance owns this WORKER_ROOT.')
+    except BaseException:
+        os.close(lock_fd)
+        raise
     try:
         load_state()
         # Do not dispatch while an old container may still be running.
@@ -861,7 +945,7 @@ def main():
             server.server_close()
             thread.join(timeout=30)
     finally:
-        lock.close()
+        os.close(lock_fd)
 
 
 if __name__ == '__main__':

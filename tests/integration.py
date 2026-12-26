@@ -25,7 +25,7 @@ HOST = f'http://127.0.0.1:{PORT}'
 ENV = {**os.environ, 'WORKER_ROOT': str(TMP / 'data'), 'FLEET_GATEWAY_AUDIT': str(TMP / 'audit.jsonl'),
        'FLEET_GATEWAY_BIND_HOST': '127.0.0.1', 'FLEET_GATEWAY_PORT': str(PORT),
        'FLEET_GATEWAY_QUEUE_CAPACITY': '1', 'FLEET_GATEWAY_HOST': HOST}
-LOG = (TMP / 'server.log').open('w')
+LOG = (TMP / 'server.log').open('w', encoding='utf-8')
 SERVER = None
 OWNER_LABEL = 'fleet-gateway.owner=' + hashlib.sha256(str((TMP / 'data').resolve()).encode()).hexdigest()[:20]
 
@@ -145,7 +145,7 @@ try:
         request('GET', f'/jobs/{jid}/artifacts/leak', expected=404)
         request('GET', f'/jobs/{jid}/artifacts/..%2Fjob.json', expected=404)
         gzip.decompress(request('GET', f'/jobs/{jid}/artifacts/work.tar.gz')[0])
-        events = [json.loads(line) for line in (TMP / 'audit.jsonl').read_text().splitlines()]
+        events = [json.loads(line) for line in (TMP / 'audit.jsonl').read_text(encoding='utf-8').splitlines()]
         assert any(e['event'] == 'finished' and e['job_id'] == jid and e['caller']['ip'] == '127.0.0.1' for e in events)
         gone(jid)
         print('PASS health/client health, explicit-shell validation, body cap, artifacts/symlink/FIFO/traversal, log offset, audit, idempotency')
@@ -189,7 +189,7 @@ try:
         print('PASS 512 MiB artifact overflow, separate execution/publication result, root symlink refusal')
         result = json.loads(client('run', 'echo client-log; echo client-artifact > work/client.txt', '--json'))
         assert result['execution_ok']
-        assert (TMP / ('fleet-run-artifacts-' + result['job_id']) / 'client.txt').read_text() == 'client-artifact\n'
+        assert (TMP / ('fleet-run-artifacts-' + result['job_id']) / 'client.txt').read_text(encoding='utf-8') == 'client-artifact\n'
         client('run', 'exit 7', expected=1)
         nw = client('run', 'echo no-wait', '--no-wait').strip()
         wait(nw)
@@ -253,7 +253,7 @@ finally:
         subprocess.run(['docker', 'rm', '-f', cid], capture_output=True)
     LOG.close()
     if sys.exc_info()[0]:
-        print((TMP / 'server.log').read_text(), file=sys.stderr)
+        print((TMP / 'server.log').read_text(encoding='utf-8', errors='replace'), file=sys.stderr)
         print('Failure evidence: ' + str(TMP), file=sys.stderr)
     else:
         try:

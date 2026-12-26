@@ -33,6 +33,7 @@ class GatewayTestBase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self._saved = {
+            'RAW_ROOT': fg.RAW_ROOT,
             'ROOT': fg.ROOT,
             'AUDIT': fg.AUDIT,
             'PORT': fg.PORT,
@@ -729,6 +730,180 @@ class GatewayCoreTest(GatewayTestBase):
         self.assertTrue(fg.STOP.is_set())
         fake_server.server_close.assert_called_once()
 
+    def test_audit_symlink_fifo_mode_and_rotation_safety(self):
+        job = self.make_job('1' * 32, state='succeeded')
+        # 1. Normal audit creates file with restricted 0600 permissions and survives copytruncate rotation.
+        fg.audit('accepted', job)
+        self.assertEqual(fg.AUDIT.stat().st_mode & 0o077, 0)
+        with fg.AUDIT.open('r+b') as fh:
+            fh.truncate(0)
+        fg.audit('finished', job)
+        raw_after = fg.AUDIT.read_bytes()
+        self.assertFalse(raw_after.startswith(b'\x00'))
+        self.assertEqual(json.loads(raw_after.decode('utf-8'))['event'], 'finished')
+
+        # 2. Existing symlink, dangling symlink, FIFO, and directory at AUDIT are all refused safely.
+        target = self.tmp / 'audit_target.txt'
+        target.write_text('untouched', encoding='utf-8')
+        dangling_target = self.tmp / 'audit_dangling_target.txt'
+        audit_dir = self.tmp / 'audit_dir'
+        audit_dir.mkdir()
+        audit_fifo = self.tmp / 'audit_fifo'
+        os.mkfifo(audit_fifo)
+
+        for label, path in (
+            ('symlink', self.tmp / 'audit_link'),
+            ('dangling', self.tmp / 'audit_dangling'),
+            ('fifo', audit_fifo),
+            ('dir', audit_dir),
+        ):
+            if label == 'symlink':
+                path.symlink_to(target)
+            elif label == 'dangling':
+                path.symlink_to(dangling_target)
+            with self.subTest(label=label):
+                fg.AUDIT = path
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    fg.audit('finished', job)
+                self.assertIn('audit error:', err_buf.getvalue())
+        self.assertEqual(target.read_text(encoding='utf-8'), 'untouched')
+        self.assertFalse(dangling_target.exists())
+
+    def test_atomic_refuses_symlink_and_fifo_tmp_and_sets_0600(self):
+        target = self.tmp / 'state.json'
+        fg.atomic(target, {'ok': True})
+        self.assertEqual(target.stat().st_mode & 0o077, 0)
+
+        outside = self.tmp / 'outside.txt'
+        outside.write_text('keep', encoding='utf-8')
+        tmp_path = target.with_suffix('.tmp')
+        tmp_path.symlink_to(outside)
+        with self.assertRaises(OSError):
+            fg.atomic(target, {'overwrite': True})
+        self.assertEqual(outside.read_text(encoding='utf-8'), 'keep')
+        self.assertTrue(tmp_path.is_symlink())
+        tmp_path.unlink()
+
+        os.mkfifo(tmp_path)
+        with self.assertRaises(OSError):
+            fg.atomic(target, {'fifo': True})
+        self.assertTrue(tmp_path.exists())
+
+    def test_load_state_hardening_symlinks_fifo_and_job_id_mismatch(self):
+        # 1. Symlinked WORKER_ROOT returns early before touching idempotency.tmp or idempotency.json.
+        outside = self.tmp / 'sym_root_real'
+        outside.mkdir()
+        (outside / 'idempotency.tmp').write_text('keep-tmp', encoding='utf-8')
+        (outside / 'idempotency.json').write_text('{"k": {"job_id": "x", "expires_at": 9999999999}}', encoding='utf-8')
+        sym_root = self.tmp / 'sym_root_link'
+        sym_root.symlink_to(outside)
+        fg.RAW_ROOT = sym_root
+        fg.ROOT = sym_root.resolve()
+        fg.load_state()
+        self.assertTrue((outside / 'idempotency.tmp').exists())
+        self.assertEqual(fg.KEYS, {})
+
+        # Reset to normal root.
+        fg.RAW_ROOT = self.tmp / 'data2'
+        fg.ROOT = fg.RAW_ROOT
+        (fg.ROOT / 'jobs').mkdir(parents=True)
+
+        # 2. Symlinked idempotency.json fails closed; symlinked idempotency.tmp is preserved.
+        outside_file = self.tmp / 'outside_keys.json'
+        outside_file.write_text('{}', encoding='utf-8')
+        (fg.ROOT / 'idempotency.tmp').symlink_to(outside_file)
+        (fg.ROOT / 'idempotency.json').symlink_to(outside_file)
+        with self.assertRaises(OSError):
+            fg.load_state()
+        self.assertTrue((fg.ROOT / 'idempotency.tmp').is_symlink())
+        (fg.ROOT / 'idempotency.json').unlink()
+
+        # Non-dict idempotency.json raises ValueError.
+        (fg.ROOT / 'idempotency.json').write_text('["not-dict"]', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            fg.load_state()
+        (fg.ROOT / 'idempotency.json').unlink()
+
+        # 3. FIFO at job.json does not hang or delete job dir; mismatched job_id is ignored.
+        fifo_dir = fg.ROOT / 'jobs' / ('1' * 32)
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / 'job.json')
+
+        bad_id_dir = fg.ROOT / 'jobs' / ('2' * 32)
+        bad_id_dir.mkdir()
+        (bad_id_dir / 'job.json').write_text(
+            json.dumps({'job_id': '../../escape', 'state': 'succeeded', 'created_at': time.time()}),
+            encoding='utf-8',
+        )
+
+        fg.load_state()
+        self.assertTrue(fifo_dir.exists())
+        self.assertEqual(fg.JOBS, {})
+
+    def test_main_refuses_symlink_and_fifo_gateway_lock_and_audit(self):
+        fg.PORT = 9494
+        env = {'FLEET_GATEWAY_BIND_HOST': '127.0.0.1'}
+
+        # 1. Dangling symlink and FIFO at gateway.lock are refused without creating symlink target.
+        dangling_target = self.tmp / 'lock_dangling_target'
+        lock_path = fg.ROOT / 'gateway.lock'
+        lock_path.symlink_to(dangling_target)
+        with mock.patch.dict(os.environ, env):
+            with self.assertRaisesRegex(SystemExit, 'Cannot open'):
+                fg.main()
+        self.assertFalse(dangling_target.exists())
+        lock_path.unlink()
+
+        os.mkfifo(lock_path)
+        with mock.patch.dict(os.environ, env):
+            with self.assertRaisesRegex(SystemExit, 'regular file'):
+                fg.main()
+        lock_path.unlink()
+
+        # 2. Symlink, FIFO, and directory at AUDIT are refused at startup.
+        audit_dir = self.tmp / 'startup_audit_dir'
+        audit_dir.mkdir()
+        audit_fifo = self.tmp / 'startup_audit_fifo'
+        os.mkfifo(audit_fifo)
+        audit_link = self.tmp / 'startup_audit_link'
+        audit_link.symlink_to(self.tmp / 'missing_audit')
+        for bad_audit in (audit_link, audit_fifo, audit_dir):
+            with self.subTest(bad_audit=bad_audit.name):
+                fg.AUDIT = bad_audit
+                with mock.patch.dict(os.environ, env):
+                    with self.assertRaisesRegex(SystemExit, 'FLEET_GATEWAY_AUDIT'):
+                        fg.main()
+
+    def test_publish_reserves_work_tar_gz_dir_normalizes_tar_and_guards_tmp_symlink(self):
+        job = self.make_job('a' * 32)
+        work = fg.folder(job) / 'scratch' / 'work'
+        (work / 'work.tar.gz').mkdir()
+        (work / 'work.tar.gz' / 'hidden_inside.txt').write_text('no', encoding='utf-8')
+        (work / 'caf\u00e9.txt').write_text('bonjour\n', encoding='utf-8')
+        fg.publish(job)
+        self.assertTrue(job['published_ok'], job)
+        self.assertEqual(job['artifacts'], ['caf\u00e9.txt', 'work.tar.gz'])
+        self.assertEqual(job['artifacts_skipped'], 1)
+        with tarfile.open(fg.folder(job) / 'work.tar.gz', 'r:gz', encoding='utf-8') as tar:
+            members = tar.getmembers()
+            self.assertEqual([m.name for m in members], ['caf\u00e9.txt'])
+            self.assertEqual((members[0].uid, members[0].gid, members[0].uname, members[0].gname, members[0].mode),
+                             (0, 0, '', '', 0o444))
+
+        # Pre-existing symlink at work.tar.gz.tmp must fail publication safely without clobbering target.
+        job2 = self.make_job('b' * 32)
+        (fg.folder(job2) / 'scratch' / 'work' / 'ok.txt').write_text('ok', encoding='utf-8')
+        outside = self.tmp / 'tar_target.bin'
+        outside.write_bytes(b'preserve')
+        tar_tmp = fg.folder(job2) / 'work.tar.gz.tmp'
+        tar_tmp.symlink_to(outside)
+        fg.publish(job2)
+        self.assertFalse(job2['published_ok'])
+        self.assertEqual(job2['publication_error']['code'], 'storage_error')
+        self.assertEqual(outside.read_bytes(), b'preserve')
+        self.assertTrue(tar_tmp.is_symlink())
+
 
 class GatewayHttpTest(GatewayTestBase):
     def setUp(self):
@@ -1354,6 +1529,22 @@ class GatewayHttpTest(GatewayTestBase):
         self.assertIn('must not be symlinks', proc.stderr)
         self.assertTrue(marker.exists())
         self.assertEqual(marker.read_text(encoding='utf-8'), 'keep root')
+
+    def test_http_content_length_ows_and_whoami_stop_race(self):
+        for bad_cl in (b'Content-Length: \x0b5', b'Content-Length: \x0c5'):
+            with self.subTest(bad_cl=bad_cl):
+                code, _ = self.raw_request(b'POST /jobs HTTP/1.1\r\nHost: localhost\r\n' + bad_cl + b'\r\n\r\nhello')
+                self.assertEqual(code, 400)
+
+        def stop_during_whois(_ip):
+            fg.STOP.set()
+            return {'status': 'unavailable'}
+
+        with mock.patch.object(fg, 'whois', side_effect=stop_during_whois):
+            status, body, hdrs = self.req('GET', '/whoami')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)['error'], 'gateway_shutting_down')
+        self.assertEqual(hdrs.get('Retry-After'), '5')
 
 
 if __name__ == '__main__':

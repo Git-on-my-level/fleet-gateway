@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """CLI contract tests for client/fleet-run against a stub gateway (no Docker)."""
+import gzip
 import io
 import json
 import os
@@ -67,9 +68,9 @@ class ClientTest(unittest.TestCase):
         self.route('GET', f'/jobs/{JID}/log', b'log "line"\n')
 
     def fake_curl(self, script):
-        (self.tmp / 'bin').mkdir()
+        (self.tmp / 'bin').mkdir(exist_ok=True)
         curl = self.tmp / 'bin/curl'
-        curl.write_text('#!/bin/sh\n' + script)
+        curl.write_text('#!/bin/sh\n' + script, encoding='utf-8')
         curl.chmod(0o755)
         self.env['PATH'] = f"{self.tmp / 'bin'}:{self.env['PATH']}"
 
@@ -276,7 +277,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(list(self.tmp.iterdir()), [])
         self.route('GET', path, archive('hi.txt'))
         self.cli('run', 'true')
-        self.assertEqual((self.tmp / f'fleet-run-artifacts-{JID}/hi.txt').read_text(), 'hi')
+        self.assertEqual((self.tmp / f'fleet-run-artifacts-{JID}/hi.txt').read_text(encoding='utf-8'), 'hi')
         self.assertIn('already exists', self.error('run', 'true', expected=4, code='artifact_refused')['message'])
 
     def test_curl_meta_edge_cases_and_malformed_json_fields(self):
@@ -285,7 +286,7 @@ class ClientTest(unittest.TestCase):
             with self.subTest(meta=meta):
                 (self.tmp / 'bin').mkdir(exist_ok=True)
                 curl = self.tmp / 'bin/curl'
-                curl.write_text(f'#!/bin/sh\nprintf "{meta}"; echo "curl: (7) failed" >&2; exit 7\n')
+                curl.write_text(f'#!/bin/sh\nprintf "{meta}"; echo "curl: (7) failed" >&2; exit 7\n', encoding='utf-8')
                 curl.chmod(0o755)
                 saved_path = self.env['PATH']
                 self.env['PATH'] = f"{self.tmp / 'bin'}:{saved_path}"
@@ -351,31 +352,172 @@ class ClientTest(unittest.TestCase):
         curl = self.tmp / 'bin/curl'
         self.env['PATH'] = f"{self.tmp / 'bin'}:{saved_path}"
         try:
-            curl.write_text('#!/bin/sh\nprintf "000 0 17 0.000336"; echo "curl: (28) Operation timed out" >&2; exit 28\n')
+            curl.write_text('#!/bin/sh\nprintf "000 0 17 0.000336"; echo "curl: (28) Operation timed out" >&2; exit 28\n', encoding='utf-8')
             curl.chmod(0o755)
             v_post = self.error('run', 'true', expected=8, code='request_timeout')
             self.assertTrue(v_post['write_sent'] and not v_post['retryable'])
             self.assertRegex(v_post['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
 
-            curl.write_text('#!/bin/sh\nprintf "000 0 0 0,000336"; echo "curl: (28) Operation timed out" >&2; exit 28\n')
+            curl.write_text('#!/bin/sh\nprintf "000 0 0 0,000336"; echo "curl: (28) Operation timed out" >&2; exit 28\n', encoding='utf-8')
             v_get = self.error('health', expected=8, code='request_timeout')
             self.assertTrue(v_get['retryable'] and not v_get['write_sent'])
 
-            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; echo "curl: (28) Connection timed out" >&2; exit 28\n')
+            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; echo "curl: (28) Connection timed out" >&2; exit 28\n', encoding='utf-8')
             v_conn = self.error('health', expected=6, code='transport')
             self.assertTrue(v_conn['retryable'] and not v_conn['write_sent'])
 
             # Non-standard curl stderr line 1 and empty stderr must never yield blank error messages.
-            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; echo "TLS cert rejected" >&2; exit 60\n')
+            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; echo "TLS cert rejected" >&2; exit 60\n', encoding='utf-8')
             v_tls = self.error('health', expected=6, code='transport')
             self.assertIn('TLS cert rejected', v_tls['message'])
             self.assertFalse(v_tls['retryable'])
 
-            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; exit 60\n')
+            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; exit 60\n', encoding='utf-8')
             v_empty = self.error('health', expected=6, code='transport')
             self.assertIn('curl exit 60', v_empty['message'])
         finally:
             self.env['PATH'] = saved_path
+
+    def test_tar_hardening_paths_modes_devices_duplicates_trailing_and_size_bombs(self):
+        self.job(artifacts=['work.tar.gz'])
+        path = f'/jobs/{JID}/artifacts/work.tar.gz'
+
+        def make_gz(builder):
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode='w:gz', format=tarfile.PAX_FORMAT, encoding='utf-8') as tar:
+                builder(tar)
+            return out.getvalue()
+
+        def special(name, typ, mode=0o644, linkname='', pax=None, payload=b''):
+            def _b(tar):
+                ti = tarfile.TarInfo(name)
+                ti.type = typ
+                ti.mode = mode
+                ti.linkname = linkname
+                if pax:
+                    ti.pax_headers = pax
+                ti.size = len(payload)
+                tar.addfile(ti, io.BytesIO(payload) if payload else None)
+            return make_gz(_b)
+
+        def dup_members(tar):
+            for data in (b'v1', b'v2'):
+                ti = tarfile.TarInfo('dup.txt')
+                ti.size = len(data)
+                tar.addfile(ti, io.BytesIO(data))
+
+        # Smuggled non-zero bytes after tar EOF zero blocks.
+        raw_tar = io.BytesIO()
+        with tarfile.open(fileobj=raw_tar, mode='w', format=tarfile.PAX_FORMAT, encoding='utf-8') as tar:
+            ti = tarfile.TarInfo('ok.txt')
+            ti.size = 2
+            tar.addfile(ti, io.BytesIO(b'hi'))
+        smuggled_buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=smuggled_buf, mode='wb') as gz:
+            gz.write(raw_tar.getvalue()[:2048] + b'SMUGGLED' + b'\0' * 504)
+
+        # Declared member size > 512 MiB in a tiny PAX header (instant detection without writing 512 MiB).
+        huge_hdr_raw = io.BytesIO()
+        ti_huge = tarfile.TarInfo('huge.bin')
+        ti_huge.size = 512 * 1024 * 1024 + 1
+        huge_hdr_raw.write(ti_huge.tobuf(tarfile.PAX_FORMAT, encoding='utf-8'))
+        huge_hdr_gz = io.BytesIO()
+        with gzip.GzipFile(fileobj=huge_hdr_gz, mode='wb') as gz:
+            gz.write(huge_hdr_raw.getvalue())
+
+        # Trailing gzip decompression bomb (> 512 MiB decompressed zeros after empty tar).
+        bomb_gz = io.BytesIO()
+        with gzip.GzipFile(fileobj=bomb_gz, mode='wb', compresslevel=1) as gz:
+            chunk = b'\0' * (1024 * 1024)
+            for _ in range(513):
+                gz.write(chunk)
+
+        cases = [
+            (archive('./dot.txt'), 'unsafe tar member'),
+            (archive('a/./b.txt'), 'unsafe tar member'),
+            (archive('a//b.txt'), 'unsafe tar member'),
+            (special('fifo', tarfile.FIFOTYPE), 'unsafe tar member'),
+            (special('chrdev', tarfile.CHRTYPE), 'unsafe tar member'),
+            (special('blkdev', tarfile.BLKTYPE), 'unsafe tar member'),
+            (special('suid', tarfile.REGTYPE, mode=0o4755, payload=b'x'), 'unsafe tar member'),
+            (special('sgid', tarfile.REGTYPE, mode=0o2755, payload=b'x'), 'unsafe tar member'),
+            (special('sticky', tarfile.REGTYPE, mode=0o1755, payload=b'x'), 'unsafe tar member'),
+            (special('sneaky', tarfile.REGTYPE, linkname='/etc/passwd', payload=b'x'), 'unsafe tar member'),
+            (special('paxlink', tarfile.REGTYPE, pax={'linkpath': '/etc/passwd'}, payload=b'x'), 'unsafe tar member'),
+            (special('sparse', tarfile.REGTYPE, pax={'GNU.sparse.major': '1'}, payload=b'x'), 'unsafe tar member'),
+            (make_gz(dup_members), 'unsafe tar member'),
+            (smuggled_buf.getvalue(), 'unsafe tar member'),
+            (huge_hdr_gz.getvalue(), 'exceeds 512 MiB'),
+            (bomb_gz.getvalue(), 'exceeds 512 MiB'),
+        ]
+        for data, expected_msg in cases:
+            with self.subTest(expected_msg=expected_msg, size=len(data)):
+                self.route('GET', path, data)
+                err = self.error('run', 'true', expected=4, code='artifact_refused')
+                self.assertIn(expected_msg, err['message'])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_http_408_invalid_state_multi_headers_globoff_and_c_locale_utf8(self):
+        # 1. HTTP 408 on POST /jobs exits 8 request_timeout with retryable=True and write_sent=False.
+        self.route('POST', '/jobs', {'error': 'request_timeout'}, 408)
+        v408 = self.error('run', 'true', expected=8, code='request_timeout')
+        self.assertTrue(v408['retryable'] and not v408['write_sent'])
+
+        # 2. Unknown or null state values fail closed as bad_response (exit 6).
+        for bad_state in (None, 'bogus_state', 123):
+            with self.subTest(bad_state=bad_state):
+                self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': bad_state})
+                self.error('status', JID, expected=6, code='bad_response')
+
+        # 3. Only the final HTTP response header block is consulted (ignoring earlier 100 Continue / proxy headers).
+        saved_path = self.env['PATH']
+        self.fake_curl(
+            'out=; hdr=\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in -o) out=$2; shift 2 ;; -D) hdr=$2; shift 2 ;; *) shift ;; esac\n'
+            'done\n'
+            'printf "HTTP/1.1 100 Continue\\r\\nX-Log-Truncated: true\\r\\n\\r\\nHTTP/1.1 200 OK\\r\\n\\r\\n" > "$hdr"\n'
+            'printf "hello\\n" > "$out"\n'
+            'printf "200 10 0 0.001"\n'
+        )
+        try:
+            log_obj = json.loads(self.cli('log', JID, '--json').stdout)
+            self.assertEqual(log_obj, {'job_id': JID, 'truncated': False, 'log': 'hello\n'})
+        finally:
+            self.env['PATH'] = saved_path
+
+        # 4. Under LC_ALL=C PYTHONUTF8=0: UTF-8 scripts, keys, non-ASCII error bodies, and UTF-8 tar artifacts work.
+        saved_lc = self.env.get('LC_ALL')
+        saved_utf8 = self.env.get('PYTHONUTF8')
+        self.env['LC_ALL'] = 'C'
+        self.env['PYTHONUTF8'] = '0'
+        try:
+            self.route('POST', '/jobs', {'error': 'bad caf\u00e9 input'}, 400)
+            v_err = self.error('run', 'echo caf\u00e9', '--key', 'k-\u00e9', expected=2, code='rejected')
+            self.assertIn('bad caf', v_err['message'])
+            sent_body = json.loads(self.server.seen[-1][2])
+            self.assertEqual(sent_body['script'], 'echo caf\u00e9')
+            self.assertEqual(sent_body['idempotency_key'], 'k-\u00e9')
+
+            self.job(artifacts=['work.tar.gz'])
+            self.route('GET', f'/jobs/{JID}/artifacts/work.tar.gz', archive('caf\u00e9.txt'))
+            self.cli('run', 'echo caf\u00e9')
+            self.assertEqual((self.tmp / f'fleet-run-artifacts-{JID}/caf\u00e9.txt').read_text(encoding='utf-8'), 'hi')
+        finally:
+            if saved_lc is None:
+                self.env.pop('LC_ALL', None)
+            else:
+                self.env['LC_ALL'] = saved_lc
+            if saved_utf8 is None:
+                self.env.pop('PYTHONUTF8', None)
+            else:
+                self.env['PYTHONUTF8'] = saved_utf8
+
+        # 5. --globoff prevents curl from expanding {a,b} into multiple HTTP requests.
+        before = len(self.server.seen)
+        self.error('health', '--host', self.env['FLEET_GATEWAY_HOST'] + '/{a,b}', expected=6, code='http_error')
+        # Exact 2 runs in self.error (text + --json) => 2 requests total, not 4.
+        self.assertEqual(len(self.server.seen) - before, 2)
 
 
 if __name__ == '__main__':

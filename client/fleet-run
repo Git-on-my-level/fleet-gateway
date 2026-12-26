@@ -84,7 +84,7 @@ HELP
 
 json=0; sent=false
 # Reduce text to a bounded, printable ASCII string that is safe inside JSON.
-clean() { printf '%s' "$1" | LC_ALL=C tr -c ' -~' '?' | tr '\\"' "/'" | cut -c "1-$2"; }
+clean() { printf '%s' "$1" | LC_ALL=C tr -c ' -~' '?' | LC_ALL=C tr '\\"' "/'" | LC_ALL=C cut -c "1-$2"; }
 # fail EXIT CODE MESSAGE NEXT [RETRYABLE]: one stderr line, at most 300 bytes.
 fail() {
     local message next
@@ -188,12 +188,11 @@ nonzero() {
     esac
 }
 request() {
-    local method=$1 path=$2 output=$3 meta code bytes uploaded pretransfer progressed detail rc=0
+    local method=$1 path=$2 output=$3 meta code bytes uploaded pretransfer progressed=0 detail rc=0
     shift 3
     rm -f "$tmp/headers" "$tmp/curl" "$output"
-    meta=$(curl --silent --show-error --connect-timeout 5 --max-time 40 -D "$tmp/headers" -o "$output" \
+    meta=$(curl --globoff --silent --show-error --connect-timeout 5 --max-time 40 -D "$tmp/headers" -o "$output" \
         -w '%{http_code} %{size_request} %{size_upload} %{time_pretransfer}' -X "$method" "$host$path" "$@" 2>"$tmp/curl") || rc=$?
-    code=; bytes=0; uploaded=0; pretransfer=0; progressed=0
     read -r code bytes uploaded pretransfer _ <<< "$meta" || true
     if nonzero "$bytes" || nonzero "$uploaded" || nonzero "$pretransfer"; then
         progressed=1
@@ -216,7 +215,7 @@ request() {
     case "$code" in 2??) return ;; esac
     # These responses mean the gateway refused the write.
     case "$method:$code" in GET:*) ;; *:4??|*:503) sent=false ;; esac
-    detail=$(python3 -c 'import json,os,sys
+    detail=$(python3 -X utf8 -c 'import json,os,sys
 body = ""
 try:
     with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
@@ -228,23 +227,26 @@ except (OSError, ValueError):
 after = ""
 if os.path.exists(sys.argv[2]):
     with open(sys.argv[2], encoding="latin-1") as hf:
-        for line in hf.read().splitlines():
-            if ":" in line and line.split(":", 1)[0].strip().lower() == "retry-after":
-                after = line.split(":", 1)[1].strip()
-                break
+        raw_hdrs = hf.read().replace("\r\n", "\n")
+    blocks = [b for b in raw_hdrs.split("\n\n") if b.strip()]
+    for line in (blocks[-1].splitlines() if blocks else []):
+        if ":" in line and line.split(":", 1)[0].strip().lower() == "retry-after":
+            after = line.split(":", 1)[1].strip()
+            break
 print((" (retry after " + after + "s)" if after else "") + (" " + body if body else ""))' "$output" "$tmp/headers" 2>/dev/null) || detail=
     detail="HTTP $code$detail"
     case "$code:$path" in
         400:*|413:*) next="fleet-run help $verb"; fail_request 2 rejected "$detail" false ;;
         401:*|403:*) fail_request 3 auth "$detail" false ;;
         404:/jobs/*) next="fleet-run help $verb"; fail_request 3 not_found "$detail" false ;;
+        408:*) fail_request 8 request_timeout "$detail" true ;;
         429:*|5??:*) fail_request 6 unavailable "$detail" true ;;
         *) fail_request 6 http_error "$detail" false ;;
     esac
 }
 bad_response() { fail_request 6 bad_response 'unexpected response; is this a fleet gateway?' false; }
 field() {
-    python3 -c 'import json,sys
+    python3 -X utf8 -c 'import json,sys
 with open(sys.argv[1], encoding="utf-8") as f:
     d = json.load(f)
 if not isinstance(d, dict) or sys.argv[2] not in d or isinstance(d[sys.argv[2]], (dict, list)):
@@ -252,7 +254,7 @@ if not isinstance(d, dict) or sys.argv[2] not in d or isinstance(d[sys.argv[2]],
 print(d[sys.argv[2]])' "$1" "$2" 2>/dev/null || bad_response
 }
 emit() {
-    python3 -c 'import json,sys
+    python3 -X utf8 -c 'import json,sys
 with open(sys.argv[1], encoding="utf-8") as f:
     print(json.dumps(json.load(f), separators=(",", ":")))' \
         "$1" > "$tmp/out" 2>/dev/null || bad_response
@@ -263,11 +265,13 @@ case "$verb" in
     health|whoami) request GET "/$verb" "$tmp/body"; emit "$tmp/body"; exit 0 ;;
     log) request GET "/jobs/$arg/log" "$tmp/body"
         if [ "$json" -eq 0 ]; then cat "$tmp/body"; exit 0; fi
-        python3 -c 'import json,os,sys
+        python3 -X utf8 -c 'import json,os,sys
 hdrs = []
 if os.path.exists(sys.argv[3]):
     with open(sys.argv[3], encoding="latin-1") as hf:
-        hdrs = hf.read().splitlines()
+        raw_hdrs = hf.read().replace("\r\n", "\n")
+    blocks = [b for b in raw_hdrs.split("\n\n") if b.strip()]
+    hdrs = blocks[-1].splitlines() if blocks else []
 trunc = any(h.split(":", 1)[0].strip().lower() == "x-log-truncated" and h.split(":", 1)[1].strip().lower() == "true" for h in hdrs if ":" in h)
 with open(sys.argv[1], "rb") as f:
     log = f.read().decode("utf-8", "replace")
@@ -277,12 +281,13 @@ print(json.dumps(dict(job_id=sys.argv[2], truncated=trunc, log=log), separators=
     cancel) request DELETE "/jobs/$arg" "$tmp/body"; emit "$tmp/body"; exit 0 ;;
     status) request GET "/jobs/$arg" "$tmp/body"
         state=$(field "$tmp/body" state)
+        case "$state" in queued|running|succeeded|failed|cancelled|timed_out) ;; *) bad_response ;; esac
         emit "$tmp/body"
         case "$state" in failed|cancelled) exit 1 ;; timed_out) exit 8 ;; *) exit 0 ;; esac ;;
 esac
 
-[ -n "$key" ] || key=$(python3 -c 'import uuid; print(uuid.uuid4())')
-python3 -c 'import json,sys; print(json.dumps(dict(script=sys.argv[1],timeout_seconds=int(sys.argv[2]),idempotency_key=sys.argv[3])))' \
+[ -n "$key" ] || key=$(python3 -X utf8 -c 'import uuid; print(uuid.uuid4())')
+python3 -X utf8 -c 'import json,sys; print(json.dumps(dict(script=sys.argv[1],timeout_seconds=int(sys.argv[2]),idempotency_key=sys.argv[3])))' \
     "$arg" "$timeout" "$key" > "$tmp/request"
 request POST /jobs "$tmp/body" -H 'Content-Type: application/json' -H 'Expect:' --data-binary "@$tmp/request"
 job_id=$(field "$tmp/body" job_id)
@@ -296,6 +301,7 @@ fi
 while :; do
     request GET "/jobs/$id" "$tmp/status"
     state=$(field "$tmp/status" state)
+    case "$state" in queued|running|succeeded|failed|cancelled|timed_out) ;; *) bad_response ;; esac
     echo "$id $state" >&2
     case "$state" in queued|running) sleep 5 ;; *) break ;; esac
 done
@@ -303,27 +309,75 @@ request GET "/jobs/$id/log" "$tmp/log"
 tail -n 30 "$tmp/log" >&2
 exit_code=$(field "$tmp/status" exit_code)
 echo "exit_code=$exit_code" >&2
-if python3 -c 'import json,sys
+if python3 -X utf8 -c 'import json,sys
 with open(sys.argv[1], encoding="utf-8") as f:
     a = json.load(f).get("artifacts")
 sys.exit(not (isinstance(a, list) and "work.tar.gz" in a))' "$tmp/status" 2>/dev/null; then
     request GET "/jobs/$id/artifacts/work.tar.gz" "$tmp/work.tar.gz"
     refused=0
-    # Validate the archive, paths AND member types before BSD/GNU tar extraction.
-    python3 - "$tmp/work.tar.gz" > "$tmp/reason" 2>/dev/null <<'PY' || refused=1
-import pathlib, sys, tarfile
-with tarfile.open(sys.argv[1], 'r:gz') as archive:
-    for item in archive:
-        path = pathlib.PurePosixPath(item.name)
-        if '\x00' in item.name or item.name.endswith('/') or not path.parts or path.is_absolute() or '..' in path.parts or not item.isfile():
-            print('unsafe tar member: ' + ascii(item.name))
-            sys.exit(1)
+    # Validate the archive, paths, types, modes, trailing data AND 512 MiB cap before tar extraction.
+    python3 -X utf8 - "$tmp/work.tar.gz" > "$tmp/reason" 2>/dev/null <<'PY' || refused=1
+import gzip, sys, tarfile
+
+TAR_CAP = 512 * 1024 * 1024
+
+class BoundedReader:
+    def __init__(self, stream, cap):
+        self.stream, self.cap, self.total = stream, cap, 0
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = 65536
+        chunk = self.stream.read(size)
+        if chunk:
+            self.total += len(chunk)
+            if self.total > self.cap:
+                raise OverflowError('artifact archive exceeds 512 MiB limit')
+        return chunk
+
+try:
+    with gzip.open(sys.argv[1], 'rb') as gz:
+        reader = BoundedReader(gz, TAR_CAP)
+        seen = set()
+        total_files = 0
+        with tarfile.open(fileobj=reader, mode='r|', bufsize=512, encoding='utf-8', errors='strict') as archive:
+            for item in archive:
+                parts = item.name.split('/')
+                if (
+                    '\x00' in item.name
+                    or not parts
+                    or any(p in ('', '.', '..') for p in parts)
+                    or item.name in seen
+                    or item.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                    or item.issparse()
+                    or any(k.startswith('GNU.sparse') for k in item.pax_headers)
+                    or item.linkname
+                    or 'linkpath' in item.pax_headers
+                    or item.size < 0
+                    or (item.mode & 0o7000)
+                ):
+                    print('unsafe tar member: ' + ascii(item.name))
+                    sys.exit(1)
+                seen.add(item.name)
+                total_files += item.size
+                if total_files > TAR_CAP:
+                    raise OverflowError('artifact archive exceeds 512 MiB limit')
+        while True:
+            tail = reader.read(65536)
+            if not tail:
+                break
+            if tail.strip(b'\x00'):
+                print('unsafe tar member: trailing data after archive end')
+                sys.exit(1)
+except OverflowError as exc:
+    print(str(exc))
+    sys.exit(1)
 PY
     reason=$(cat "$tmp/reason")
     [ "$refused" -eq 0 ] || fail 4 artifact_refused "${reason:-invalid artifact archive}" "$next"
     destination="./fleet-run-artifacts-$id"
     mkdir "$destination" 2>/dev/null || fail 4 artifact_refused "cannot create $destination (already exists?)" "$next"
-    tar -xzf "$tmp/work.tar.gz" -C "$destination" 2>/dev/null || { rm -rf "$destination" || true; fail 4 artifact_refused 'artifact extraction failed' "$next"; }
+    tar -xzof "$tmp/work.tar.gz" -C "$destination" 2>/dev/null || { chmod -R u+rwx "$destination" 2>/dev/null || true; rm -rf "$destination" || true; fail 4 artifact_refused 'artifact extraction failed' "$next"; }
     echo "artifacts: $destination" >&2
 else
     echo "fleet-run: note: no artifacts published (put script outputs in /work/work/)" >&2

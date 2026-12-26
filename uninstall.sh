@@ -14,8 +14,8 @@ fi
 root=/var/lib/fleet-gateway
 log=/var/log/fleet-gateway/runs.jsonl
 if [ -f /etc/fleet-gateway/config.env ]; then
-    cfg_root=$(sed -n 's/^WORKER_ROOT=//p' /etc/fleet-gateway/config.env | sed -n '1p')
-    cfg_log=$(sed -n 's/^FLEET_GATEWAY_AUDIT=//p' /etc/fleet-gateway/config.env | sed -n '1p')
+    cfg_root=$(sed -n 's/^WORKER_ROOT=//p' /etc/fleet-gateway/config.env | sed -n '1p' | tr -d '\r')
+    cfg_log=$(sed -n 's/^FLEET_GATEWAY_AUDIT=//p' /etc/fleet-gateway/config.env | sed -n '1p' | tr -d '\r')
     root=${cfg_root:-$root}
     log=${cfg_log:-$log}
 fi
@@ -32,29 +32,71 @@ rmdir /opt/fleet-gateway /etc/fleet-gateway 2>/dev/null || true
 systemctl daemon-reload
 if [ "$purge" -eq 1 ]; then
     # Delete only gateway-owned records; never recursively delete a configured root.
-    python3 - "$root" "$log" <<'PY'
-import json, pathlib, shutil, sys
+    python3 -X utf8 - "$root" "$log" <<'PY'
+import json, os, pathlib, shutil, stat, sys
+
+def rmtree_safe(path):
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        if os.path.islink(path):
+            return
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+        for parent, dirs, _files in os.walk(path, followlinks=False):
+            for name in dirs:
+                child = os.path.join(parent, name)
+                if not os.path.islink(child):
+                    try:
+                        os.chmod(child, 0o700)
+                    except OSError:
+                        pass
+        shutil.rmtree(path)
+
 root = pathlib.Path(sys.argv[1])
-if not root.is_absolute():
-    raise SystemExit('refusing non-absolute WORKER_ROOT: ' + sys.argv[1])
+if not root.is_absolute() or root == pathlib.Path('/') or '..' in root.parts:
+    raise SystemExit('refusing unsafe WORKER_ROOT: ' + sys.argv[1])
 jobs = root / 'jobs'
 if not root.is_symlink() and not jobs.is_symlink() and jobs.is_dir():
-    for record in jobs.glob('*/job.json'):
-        if record.parent.is_symlink() or record.is_symlink():
+    for entry in jobs.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if len(entry.name) != 32 or not all(c in '0123456789abcdef' for c in entry.name):
+            continue
+        record = entry / 'job.json'
+        try:
+            fd = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
             continue
         try:
-            job = json.loads(record.read_text(encoding='utf-8'))
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                continue
+            inp = os.fdopen(fd, 'r', encoding='utf-8')
+        except OSError:
+            os.close(fd)
+            continue
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            with inp:
+                job = json.load(inp)
         except (OSError, ValueError):
             continue
-        if isinstance(job, dict) and job.get('job_id') == record.parent.name and job.get('job_type') == 'shell':
-            shutil.rmtree(record.parent)
+        if isinstance(job, dict) and job.get('job_id') == entry.name and job.get('job_type') == 'shell':
+            rmtree_safe(entry)
 if not root.is_symlink():
     for name in ('idempotency.json', 'idempotency.tmp', 'gateway.lock'):
         target = root / name
         if not target.is_symlink() and target.is_file():
             target.unlink(missing_ok=True)
 audit = pathlib.Path(sys.argv[2])
-if audit.is_absolute() and not audit.is_symlink() and audit.is_file():
+if audit.is_absolute() and audit != pathlib.Path('/') and '..' not in audit.parts and not audit.is_symlink() and audit.is_file():
     audit.unlink(missing_ok=True)
 PY
 fi
