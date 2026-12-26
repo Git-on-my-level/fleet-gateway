@@ -154,6 +154,14 @@ class ClientTest(unittest.TestCase):
         value = self.error('run', 'true', expected=6, code='unavailable')
         self.assertIn('retry after 5s', value['message'])
         self.assertTrue(value['retryable'] and not value['write_sent'])
+        self.route('POST', '/jobs', {'error': 'gateway_shutting_down'}, 503, Retry_After='5')
+        value = self.error('run', 'true', expected=6, code='unavailable')
+        self.assertIn('gateway_shutting_down', value['message'])
+        self.assertIn('retry after 5s', value['message'])
+        self.assertTrue(value['retryable'] and not value['write_sent'])
+        self.route('GET', '/health', b'<html>down</html>', 503, RETRY_AFTER='7  ')
+        value = self.error('health', expected=6, code='unavailable')
+        self.assertIn('retry after 7s', value['message'])
         self.route('POST', '/jobs', {'error': 'explicit script string required'}, 400)
         self.error('run', ' ', expected=2, code='rejected')
 
@@ -222,6 +230,9 @@ class ClientTest(unittest.TestCase):
         self.cli('--timeout', '0060', 'run', '--key', 'k', '--no-wait', '--', '--help "\u00e9"')
         self.assertEqual(json.loads(self.server.seen[-1][2]),
                          {'script': '--help "\u00e9"', 'timeout_seconds': 60, 'idempotency_key': 'k'})
+        large = 'echo ' + 'a' * 2500
+        self.cli('run', large, '--no-wait')
+        self.assertEqual(json.loads(self.server.seen[-1][2])['script'], large)
 
     def test_artifacts(self):
         self.job(artifacts=['work.tar.gz'])
@@ -243,9 +254,22 @@ class ClientTest(unittest.TestCase):
             item.type = tarfile.REGTYPE
             item.size = 2
             tar.addfile(item, io.BytesIO(b'hi'))
+        def special_tar(name, typ, linkname=''):
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode='w:gz', format=tarfile.PAX_FORMAT) as tar:
+                item = tarfile.TarInfo(name)
+                item.type = typ
+                item.linkname = linkname
+                tar.addfile(item)
+            return out.getvalue()
+
         for data, message in ((archive('../evil'), 'unsafe tar member'), (archive(''), 'unsafe tar member'),
                               (archive('.'), 'unsafe tar member'), (nul_member.getvalue(), 'unsafe tar member'),
-                              (slash_file.getvalue(), 'unsafe tar member'), (b'junk', 'invalid artifact'),
+                              (slash_file.getvalue(), 'unsafe tar member'),
+                              (special_tar('sym', tarfile.SYMTYPE, '/etc/passwd'), 'unsafe tar member'),
+                              (special_tar('hard', tarfile.LNKTYPE, '/etc/passwd'), 'unsafe tar member'),
+                              (special_tar('adir', tarfile.DIRTYPE), 'unsafe tar member'),
+                              (b'junk', 'invalid artifact'),
                               (conflict.getvalue(), 'artifact extraction failed')):
             self.route('GET', path, data)
             self.assertIn(message, self.error('run', 'true', expected=4, code='artifact_refused')['message'])
@@ -271,9 +295,13 @@ class ClientTest(unittest.TestCase):
                 finally:
                     self.env['PATH'] = saved_path
 
-        # Non-scalar JSON fields must fail closed as bad_response (exit 6).
+        # Non-scalar JSON fields and malformed job_ids must fail closed as bad_response (exit 6).
         self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': ['succeeded']})
         self.error('status', JID, expected=6, code='bad_response')
+        for bad_jid in ('short', 'G' * 32, '../' + 'a' * 29):
+            with self.subTest(bad_jid=bad_jid):
+                self.route('POST', '/jobs', {'job_id': bad_jid}, 202)
+                self.error('run', 'true', '--no-wait', expected=6, code='bad_response')
 
         # Non-list artifacts field must not trigger a bogus download.
         self.route('POST', '/jobs', {'job_id': JID}, 202)

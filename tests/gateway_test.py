@@ -577,6 +577,38 @@ class GatewayCoreTest(GatewayTestBase):
         # First sweep failed (retried on cycle 2 and succeeded); cycle 3 skipped because <3600s elapsed.
         self.assertEqual(sweep_calls, 2)
 
+    def test_rmtree_unlocks_readonly_root_and_preserves_symlink_target(self):
+        outside = self.tmp / 'outside.txt'
+        outside.write_text('keep', encoding='utf-8')
+        outside.chmod(0o644)
+        victim = self.tmp / 'victim'
+        sub = victim / 'sub'
+        sub.mkdir(parents=True)
+        (sub / 'f.txt').write_text('x', encoding='utf-8')
+        (victim / 'escape').symlink_to(outside)
+        sub.chmod(0o000)
+        victim.chmod(0o000)
+        self.addCleanup(lambda: (victim.exists() and victim.chmod(0o700), sub.exists() and sub.chmod(0o700)))
+
+        if os.geteuid() == 0:
+            real_rmtree = fg.shutil.rmtree
+            first = {'n': 0}
+
+            def fail_once(p, *args, **kwargs):
+                first['n'] += 1
+                if first['n'] == 1:
+                    raise PermissionError(13, 'Permission denied', str(p))
+                return real_rmtree(p, *args, **kwargs)
+
+            with mock.patch.object(fg.shutil, 'rmtree', side_effect=fail_once):
+                fg._rmtree(victim)
+        else:
+            fg._rmtree(victim)
+
+        self.assertFalse(victim.exists())
+        self.assertEqual(outside.read_text(encoding='utf-8'), 'keep')
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o644)
+
     def test_main_validates_port_and_handles_lock_contention(self):
         import fcntl
         fg.PORT = 0
@@ -968,6 +1000,108 @@ class GatewayHttpTest(GatewayTestBase):
         persisted_run = json.loads((fg.folder(running) / 'job.json').read_text(encoding='utf-8'))
         self.assertTrue(persisted_run.get('cancel_requested'))
         self.assertTrue(running.get('cancel_requested'))
+
+    def test_post_shutdown_precedes_health_failure_while_preserving_replay(self):
+        s_ok, d_ok, _ = self.req('POST', '/jobs', {'script': 'echo ok', 'idempotency_key': 'replay-before-stop'})
+        self.assertEqual(s_ok, 202)
+        existing_jid = json.loads(d_ok)['job_id']
+        fg.KEYS['expired-before-stop'] = {'job_id': 'e' * 32, 'expires_at': time.time() - 10}
+
+        self.health_state.update(ok=False, docker_ok=False, image_ok=False, disk_free_bytes=0)
+        fg.STOP.set()
+        with mock.patch.object(fg, 'health', side_effect=lambda: dict(self.health_state)) as health_spy:
+            for payload in (
+                {'script': 'echo no-key'},
+                {'script': 'echo new-key', 'idempotency_key': 'fresh-during-stop'},
+                {'script': 'echo expired-key', 'idempotency_key': 'expired-before-stop'},
+            ):
+                with self.subTest(payload=payload):
+                    status, data, hdrs = self.req('POST', '/jobs', payload)
+                    self.assertEqual(status, 503)
+                    self.assertEqual(json.loads(data)['error'], 'gateway_shutting_down')
+                    self.assertEqual(hdrs.get('Retry-After'), '5')
+            s_rep, d_rep, _ = self.req('POST', '/jobs', {'script': 'echo ok', 'idempotency_key': 'replay-before-stop'})
+            self.assertEqual(s_rep, 202)
+            self.assertEqual(json.loads(d_rep)['job_id'], existing_jid)
+            self.assertEqual(health_spy.call_count, 0)
+
+        # If STOP is set while health() is running and fails, shutdown still wins over worker_unavailable.
+        fg.STOP.clear()
+        def stop_during_unhealthy_probe():
+            fg.STOP.set()
+            return dict(self.health_state)
+
+        with mock.patch.object(fg, 'health', side_effect=stop_during_unhealthy_probe):
+            status, data, hdrs = self.req('POST', '/jobs', {'script': 'echo mid-stop'})
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(data)['error'], 'gateway_shutting_down')
+        self.assertEqual(hdrs.get('Retry-After'), '5')
+
+    def test_worker_start_save_failure_and_subsequent_delete_consistency(self):
+        # 1. Pre-replace save error in worker(): fail closed (ACTIVE == jid, state == queued, popped from QUEUE),
+        #    and subsequent DELETE returns clean 503/200 responses without raising ValueError.
+        status, data, _ = self.req('POST', '/jobs', {'script': 'echo start-fail'})
+        self.assertEqual(status, 202)
+        jid = json.loads(data)['job_id']
+        err_buf = io.StringIO()
+        with mock.patch.object(fg, 'save', side_effect=OSError('disk full')), \
+                contextlib.redirect_stderr(err_buf):
+            fg.worker()
+        self.assertIn('worker stopped: disk full', err_buf.getvalue())
+        self.assertEqual(fg.ACTIVE, jid)
+        self.assertEqual(fg.JOBS[jid]['state'], 'queued')
+        self.assertNotIn(jid, fg.QUEUE)
+
+        with mock.patch.object(fg, 'save', side_effect=OSError('still full')):
+            s_err, d_err, _ = self.req('DELETE', f'/jobs/{jid}')
+        self.assertEqual(s_err, 503)
+        self.assertEqual(json.loads(d_err)['error'], 'storage_error')
+        self.assertEqual(fg.JOBS[jid]['state'], 'queued')
+        self.assertEqual(fg.ACTIVE, jid)
+
+        s_del, d_del, _ = self.req('DELETE', f'/jobs/{jid}')
+        self.assertEqual(s_del, 200)
+        self.assertEqual(json.loads(d_del), {'job_id': jid, 'state': 'cancelled'})
+        self.assertEqual(fg.JOBS[jid]['state'], 'cancelled')
+        self.assertEqual(fg.ACTIVE, jid)
+        persisted = json.loads((fg.folder(fg.JOBS[jid]) / 'job.json').read_text(encoding='utf-8'))
+        self.assertEqual(persisted['state'], 'cancelled')
+
+        s_del2, d_del2, _ = self.req('DELETE', f'/jobs/{jid}')
+        self.assertEqual(s_del2, 200)
+        self.assertEqual(json.loads(d_del2), {'job_id': jid, 'state': 'cancelled'})
+
+        # 2. PostReplaceSyncError in worker(): reconciles state == running with disk and subsequent DELETE returns 202.
+        fg.ACTIVE = None
+        status2, data2, _ = self.req('POST', '/jobs', {'script': 'echo start-sync-fail'})
+        self.assertEqual(status2, 202)
+        jid2 = json.loads(data2)['job_id']
+        real_fsync = os.fsync
+        calls = {'n': 0}
+
+        def fail_dir_fsync(fd):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                raise OSError(5, 'dir fsync eio')
+            return real_fsync(fd)
+
+        err_buf2 = io.StringIO()
+        with mock.patch.object(fg.os, 'fsync', side_effect=fail_dir_fsync), \
+                contextlib.redirect_stderr(err_buf2):
+            fg.worker()
+        self.assertIn('worker stopped:', err_buf2.getvalue())
+        self.assertEqual(fg.ACTIVE, jid2)
+        self.assertEqual(fg.JOBS[jid2]['state'], 'running')
+        self.assertNotIn(jid2, fg.QUEUE)
+        persisted2 = json.loads((fg.folder(fg.JOBS[jid2]) / 'job.json').read_text(encoding='utf-8'))
+        self.assertEqual(persisted2['state'], 'running')
+
+        with mock.patch.object(fg.CV, 'wait_for', return_value=False):
+            s_run_del, d_run_del, _ = self.req('DELETE', f'/jobs/{jid2}')
+        self.assertEqual(s_run_del, 202)
+        self.assertEqual(json.loads(d_run_del), {'job_id': jid2, 'state': 'cancelling'})
+        self.assertTrue(fg.JOBS[jid2].get('cancel_requested'))
+        self.assertEqual(fg.ACTIVE, jid2)
 
 
 if __name__ == '__main__':
