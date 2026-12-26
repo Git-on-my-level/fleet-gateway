@@ -6,8 +6,10 @@ case "${1:-}" in --purge) purge=1 ;; '') ;; *) echo 'Usage: uninstall.sh [--purg
 root=/var/lib/fleet-gateway
 log=/var/log/fleet-gateway/runs.jsonl
 if [ -f /etc/fleet-gateway/config.env ]; then
-    root=$(sed -n 's/^WORKER_ROOT=//p' /etc/fleet-gateway/config.env)
-    log=$(sed -n 's/^FLEET_GATEWAY_AUDIT=//p' /etc/fleet-gateway/config.env)
+    cfg_root=$(sed -n 's/^WORKER_ROOT=//p' /etc/fleet-gateway/config.env | sed -n '1p')
+    cfg_log=$(sed -n 's/^FLEET_GATEWAY_AUDIT=//p' /etc/fleet-gateway/config.env | sed -n '1p')
+    root=${cfg_root:-$root}
+    log=${cfg_log:-$log}
 fi
 systemctl disable --now fleet-gateway.service 2>/dev/null || true
 systemctl disable --now fleet-gateway-egress.service 2>/dev/null || true
@@ -25,13 +27,20 @@ if [ "$purge" -eq 1 ]; then
     python3 - "$root" "$log" <<'PY'
 import json, pathlib, shutil, sys
 root = pathlib.Path(sys.argv[1])
+if not root.is_absolute():
+    raise SystemExit('refusing non-absolute WORKER_ROOT: ' + sys.argv[1])
 for record in (root / 'jobs').glob('*/job.json'):
-    job = json.loads(record.read_text())
-    if job.get('job_id') == record.parent.name and job.get('job_type') == 'shell':
+    try:
+        job = json.loads(record.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        continue
+    if isinstance(job, dict) and job.get('job_id') == record.parent.name and job.get('job_type') == 'shell':
         shutil.rmtree(record.parent)
-for name in ('idempotency.json','gateway.lock'):
+for name in ('idempotency.json', 'gateway.lock'):
     (root / name).unlink(missing_ok=True)
-pathlib.Path(sys.argv[2]).unlink(missing_ok=True)
+audit = pathlib.Path(sys.argv[2])
+if audit.is_absolute():
+    audit.unlink(missing_ok=True)
 PY
 fi
 echo 'Uninstalled owned gateway resources. Data retained unless --purge; shared Docker daemon settings preserved.'

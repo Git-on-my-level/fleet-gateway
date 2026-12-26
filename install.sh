@@ -43,7 +43,12 @@ python3 - "$candidate" "$bind" <<'PY'
 import ipaddress, pathlib, sys
 p = pathlib.Path(sys.argv[1]); text = p.read_text()
 if sys.argv[2]:
-    text = '\n'.join('FLEET_GATEWAY_BIND_HOST=' + sys.argv[2] if line.startswith('FLEET_GATEWAY_BIND_HOST=') else line for line in text.splitlines()) + '\n'
+    lines = text.splitlines()
+    if any(line.startswith('FLEET_GATEWAY_BIND_HOST=') for line in lines):
+        lines = ['FLEET_GATEWAY_BIND_HOST=' + sys.argv[2] if line.startswith('FLEET_GATEWAY_BIND_HOST=') else line for line in lines]
+    else:
+        lines.append('FLEET_GATEWAY_BIND_HOST=' + sys.argv[2])
+    text = '\n'.join(lines) + '\n'
 values = {}
 for line in text.splitlines():
     if not line.strip() or line.lstrip().startswith('#'): continue

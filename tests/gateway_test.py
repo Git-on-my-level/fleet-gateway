@@ -35,6 +35,7 @@ class GatewayTestBase(unittest.TestCase):
         self._saved = {
             'ROOT': fg.ROOT,
             'AUDIT': fg.AUDIT,
+            'PORT': fg.PORT,
             'CAPACITY': fg.CAPACITY,
             'RESERVE': fg.RESERVE,
             'RETENTION': fg.RETENTION,
@@ -412,6 +413,188 @@ class GatewayCoreTest(GatewayTestBase):
         self.assertEqual(fg.JOBS[queued['job_id']]['reason'], {'code': 'gateway_restart'})
         self.assertEqual(fg.KEYS['shared-key']['job_id'], 'f' * 32)
         self.assertEqual(fg.KEYS['only-in-job']['job_id'], queued['job_id'])
+        persisted_keys = json.loads((fg.ROOT / 'idempotency.json').read_text(encoding='utf-8'))
+        self.assertEqual(persisted_keys['only-in-job']['job_id'], queued['job_id'])
+        self.assertEqual(persisted_keys['shared-key']['job_id'], 'f' * 32)
+
+    def test_atomic_preserves_original_error_when_unlink_fails(self):
+        target = self.tmp / 'state.json'
+        with mock.patch.object(fg.os, 'replace', side_effect=OSError('replace failed')), \
+                mock.patch.object(Path, 'unlink', side_effect=PermissionError('rofs')):
+            with self.assertRaisesRegex(OSError, 'replace failed'):
+                fg.atomic(target, {'ok': True})
+
+    def test_sweep_orphans_releases_cv_and_protects_newly_active_job(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_ps(args, timeout=15):
+            entered.set()
+            release.wait(timeout=5)
+            return subprocess.CompletedProcess(args, 0, b'newly-active\norphan1\n', b'')
+
+        result_holder = []
+        with mock.patch.object(fg, 'command', side_effect=slow_ps), \
+                mock.patch.object(fg, 'remove_container', return_value=True) as rm:
+            t = threading.Thread(target=lambda: result_holder.append(fg.sweep_orphans()))
+            t.start()
+            self.assertTrue(entered.wait(timeout=5))
+            # CV must not be held while docker ps is running; worker can claim newly-active.
+            acquired = fg.CV.acquire(timeout=1)
+            self.assertTrue(acquired)
+            try:
+                fg.ACTIVE = 'newly-active'
+            finally:
+                fg.CV.release()
+            release.set()
+            t.join(timeout=5)
+        self.assertEqual(result_holder, [True])
+        self.assertEqual([c.args[0] for c in rm.call_args_list], ['orphan1'])
+
+    def test_publish_mkdir_error_fdopen_leak_guard_and_unlink_failure(self):
+        # dest.mkdir() OSError is handled inside publish() without raising.
+        job = self.make_job('1' * 32)
+        (fg.folder(job) / 'published').write_text('not-a-dir', encoding='utf-8')
+        fg.publish(job)
+        self.assertFalse(job['published_ok'])
+        self.assertEqual(job['publication_error']['code'], 'storage_error')
+
+        # If os.fdopen fails, the raw descriptor opened by os.open must still be closed.
+        job2 = self.make_job('2' * 32)
+        (fg.folder(job2) / 'scratch' / 'work' / 'a.txt').write_text('hello', encoding='utf-8')
+        opened = []
+        closed = []
+        real_open = os.open
+        real_close = os.close
+
+        def track_open(p, flags, *args, **kwargs):
+            fd = real_open(p, flags, *args, **kwargs)
+            if str(p).endswith('a.txt'):
+                opened.append(fd)
+            return fd
+
+        def track_close(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        with mock.patch.object(fg.os, 'open', side_effect=track_open), \
+                mock.patch.object(fg.os, 'close', side_effect=track_close), \
+                mock.patch.object(fg.os, 'fdopen', side_effect=OSError('fdopen boom')):
+            fg.publish(job2)
+        self.assertEqual(len(opened), 1)
+        self.assertIn(opened[0], closed)
+        self.assertFalse(job2['published_ok'])
+        self.assertEqual(job2['publication_error']['code'], 'storage_error')
+
+    def test_execute_unstarted_reader_closes_stdout_and_cleanup_pending_saves_once(self):
+        ok_proc = subprocess.CompletedProcess([], 0, b'', b'')
+        # 1. Thread.start failure must close proc.stdout and finish cleanly without join() error.
+        job = self.make_job('3' * 32)
+        pipe = io.BufferedReader(io.BytesIO(b'hi\n'))
+        fake_proc = mock.Mock()
+        fake_proc.stdout = pipe
+        fake_proc.poll.return_value = 0
+        fake_proc.returncode = 0
+        fake_proc.wait.return_value = 0
+        with mock.patch.object(fg, 'command', return_value=ok_proc), \
+                mock.patch.object(fg.subprocess, 'Popen', return_value=fake_proc), \
+                mock.patch.object(fg, 'remove_container', return_value=True), \
+                mock.patch.object(fg.threading.Thread, 'start', side_effect=RuntimeError('no threads')):
+            fg.execute(job)
+        self.assertTrue(pipe.closed)
+        self.assertEqual(job['state'], 'failed')
+        self.assertEqual(job['reason'], {'code': 'docker_error'})
+
+        # 2. Repeated remove_container failure only saves cleanup_pending once, and tolerates transient save OSError.
+        job2 = self.make_job('4' * 32)
+        fg.LOG_CAP = 5
+        pipe2 = io.BufferedReader(io.BytesIO(b'1234567890abcdef'))
+        fake_proc2 = mock.Mock()
+        fake_proc2.stdout = pipe2
+        fake_proc2.poll.return_value = 0
+        fake_proc2.returncode = 0
+        fake_proc2.wait.return_value = 0
+        rm_seq = iter([False, False, False, True])
+        save_reasons = []
+        real_save = fg.save
+
+        def flaky_save(j):
+            save_reasons.append(j.get('reason'))
+            if len(save_reasons) == 1:
+                raise OSError('transient disk hiccup')
+            return real_save(j)
+
+        with mock.patch.object(fg, 'command', return_value=ok_proc), \
+                mock.patch.object(fg.subprocess, 'Popen', return_value=fake_proc2), \
+                mock.patch.object(fg, 'remove_container', side_effect=lambda _jid: next(rm_seq)), \
+                mock.patch.object(fg, 'save', side_effect=flaky_save), \
+                mock.patch.object(fg.time, 'sleep'):
+            fg.execute(job2)
+        self.assertEqual(job2['state'], 'succeeded')
+        self.assertEqual(job2['log_size'], 5)
+        self.assertTrue(job2['log_truncated'])
+        self.assertEqual((fg.folder(job2) / 'log').read_bytes(), b'12345')
+        # First failed save retried once on second False, skipped on third False, then final finish save cleared reason.
+        self.assertEqual(save_reasons, [{'code': 'cleanup_pending'}, {'code': 'cleanup_pending'}, None])
+
+    def test_worker_fails_closed_on_start_save_error(self):
+        job = self.make_job('5' * 32, state='queued')
+        fg.QUEUE.append(job['job_id'])
+        err_buf = io.StringIO()
+        with mock.patch.object(fg, 'save', side_effect=OSError('disk full')), \
+                contextlib.redirect_stderr(err_buf):
+            fg.worker()
+        self.assertIn('worker stopped: disk full', err_buf.getvalue())
+        self.assertEqual(fg.ACTIVE, job['job_id'])
+        self.assertEqual(job['state'], 'queued')
+
+    def test_janitor_cleans_nested_readonly_dirs_and_retries_failed_sweep(self):
+        expired = self.make_job('6' * 32, state='succeeded')
+        expired['expires_at'] = time.time() - 10
+        locked = fg.folder(expired) / 'scratch' / 'work' / 'locked'
+        sub = locked / 'sub'
+        sub.mkdir(parents=True)
+        (sub / 'f.txt').write_text('secret', encoding='utf-8')
+        sub.chmod(0o000)
+        locked.chmod(0o000)
+        self.addCleanup(lambda: (locked.exists() and locked.chmod(0o700), sub.exists() and sub.chmod(0o700)))
+
+        waits = iter([False, False, False, True])
+        sweeps = iter([False, True])
+        sweep_calls = 0
+
+        def flaky_sweep():
+            nonlocal sweep_calls
+            sweep_calls += 1
+            return next(sweeps)
+
+        with mock.patch.object(fg.STOP, 'wait', side_effect=lambda _t: next(waits)), \
+                mock.patch.object(fg, 'sweep_orphans', side_effect=flaky_sweep), \
+                mock.patch.object(fg.time, 'monotonic', side_effect=[100.0, 110.0, 120.0]):
+            fg.janitor()
+        self.assertFalse(fg.folder(expired).exists())
+        self.assertNotIn(expired['job_id'], fg.JOBS)
+        # First sweep failed (retried on cycle 2 and succeeded); cycle 3 skipped because <3600s elapsed.
+        self.assertEqual(sweep_calls, 2)
+
+    def test_main_validates_port_and_handles_lock_contention(self):
+        import fcntl
+        fg.PORT = 0
+        with mock.patch.dict(os.environ, {'FLEET_GATEWAY_BIND_HOST': '127.0.0.1'}):
+            with self.assertRaisesRegex(SystemExit, 'Invalid port'):
+                fg.main()
+        fg.PORT = 65536
+        with mock.patch.dict(os.environ, {'FLEET_GATEWAY_BIND_HOST': '127.0.0.1'}):
+            with self.assertRaisesRegex(SystemExit, 'Invalid port'):
+                fg.main()
+
+        fg.PORT = 9494
+        lock_file = (fg.ROOT / 'gateway.lock').open('a', encoding='utf-8')
+        self.addCleanup(lock_file.close)
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with mock.patch.dict(os.environ, {'FLEET_GATEWAY_BIND_HOST': '127.0.0.1'}):
+            with self.assertRaisesRegex(SystemExit, 'Another fleet-gateway instance'):
+                fg.main()
 
 
 class GatewayHttpTest(GatewayTestBase):
@@ -670,6 +853,121 @@ class GatewayHttpTest(GatewayTestBase):
         ids = {json.loads(r[1])['job_id'] for r in results}
         self.assertEqual(len(ids), 1)
         self.assertEqual(len(fg.QUEUE), 1)
+
+    def test_post_oversized_content_length_recursion_surrogate_and_shutdown(self):
+        # Oversized Content-Length (>4300 digits) must return 413 consistently on Python 3.10+ and 3.12+.
+        code, body = self.raw_request(
+            f'POST /jobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: {"9" * 4301}\r\n\r\n'.encode()
+        )
+        self.assertEqual(code, 413)
+        self.assertEqual(json.loads(body)['error'], 'body_too_large')
+
+        # All-zero oversized Content-Length (>4300 digits) must return 400 empty body without ValueError limit crash.
+        code, body = self.raw_request(
+            f'POST /jobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: {"0" * 4301}\r\n\r\n'.encode()
+        )
+        self.assertEqual(code, 400)
+
+        # Deeply nested JSON triggers RecursionError in json.loads on Python 3.10 and 3.12; must return 400.
+        nested = b'[' * 60000 + b']' * 60000
+        status, _, _ = self.req('POST', '/jobs', nested)
+        self.assertEqual(status, 400)
+
+        # Lone UTF-16 surrogates in script or idempotency_key must return 400 and leave zero orphan job dirs.
+        for raw_json in (b'{"script":"\\ud800"}', b'{"script":"true","idempotency_key":"\\ud800"}'):
+            with self.subTest(raw_json=raw_json):
+                status, _, _ = self.req('POST', '/jobs', raw_json)
+                self.assertEqual(status, 400)
+        self.assertEqual(list((fg.ROOT / 'jobs').iterdir()), [])
+
+        # During shutdown (STOP set), new jobs get 503 while existing idempotency keys still replay 202.
+        s_ok, d_ok, _ = self.req('POST', '/jobs', {'script': 'echo ok', 'idempotency_key': 'before-stop'})
+        self.assertEqual(s_ok, 202)
+        fg.STOP.set()
+        s_new, d_new, hdrs_new = self.req('POST', '/jobs', {'script': 'echo new'})
+        self.assertEqual(s_new, 503)
+        self.assertEqual(json.loads(d_new)['error'], 'gateway_shutting_down')
+        self.assertEqual(hdrs_new.get('Retry-After'), '5')
+        s_replay, d_replay, _ = self.req('POST', '/jobs', {'script': 'echo ok', 'idempotency_key': 'before-stop'})
+        self.assertEqual(s_replay, 202)
+        self.assertEqual(json.loads(d_replay)['job_id'], json.loads(d_ok)['job_id'])
+
+    def test_get_and_delete_malformed_url_and_non_regular_log(self):
+        for raw in (
+            b'GET //[bad/health HTTP/1.1\r\nHost: localhost\r\n\r\n',
+            b'DELETE //[bad/jobs/1 HTTP/1.1\r\nHost: localhost\r\n\r\n',
+        ):
+            with self.subTest(raw=raw):
+                code, body = self.raw_request(raw)
+                self.assertEqual(code, 404)
+                self.assertEqual(json.loads(body)['error'], 'not_found')
+
+        # Non-regular file (FIFO or symlink) at log path must fail closed with 404 expired without blocking.
+        job = self.make_job('e' * 32, state='succeeded')
+        log_path = fg.folder(job) / 'log'
+        log_path.unlink()
+        os.mkfifo(log_path)
+        status, body, _ = self.req('GET', f'/jobs/{job["job_id"]}/log')
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)['error'], 'expired')
+
+        log_path.unlink()
+        log_path.symlink_to('/etc/passwd')
+        status, body, _ = self.req('GET', f'/jobs/{job["job_id"]}/log')
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)['error'], 'expired')
+
+    def test_delete_storage_error_rolls_back_queued_and_running_state(self):
+        status, data, _ = self.req('POST', '/jobs', {'script': 'echo queued'})
+        self.assertEqual(status, 202)
+        jid = json.loads(data)['job_id']
+        with mock.patch.object(fg, 'save', side_effect=OSError('rofs')):
+            status, body, _ = self.req('DELETE', f'/jobs/{jid}')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)['error'], 'storage_error')
+        self.assertEqual(fg.JOBS[jid]['state'], 'queued')
+        self.assertIn(jid, fg.QUEUE)
+        self.assertIsNone(fg.JOBS[jid]['finished_at'])
+        self.assertIsNone(fg.JOBS[jid]['expires_at'])
+
+        running = self.make_job('f' * 32, state='running')
+        with mock.patch.object(fg, 'save', side_effect=OSError('rofs')):
+            status, body, _ = self.req('DELETE', f'/jobs/{running["job_id"]}')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)['error'], 'storage_error')
+        self.assertFalse(running.get('cancel_requested', False))
+
+    def test_delete_post_replace_dir_fsync_error_reconciles_state_and_queue(self):
+        status, data, _ = self.req('POST', '/jobs', {'script': 'echo queued'})
+        self.assertEqual(status, 202)
+        jid = json.loads(data)['job_id']
+        real_fsync = os.fsync
+        calls = {'n': 0}
+
+        def fail_dir_fsync(fd):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                raise OSError(5, 'dir fsync eio')
+            return real_fsync(fd)
+
+        with mock.patch.object(fg.os, 'fsync', side_effect=fail_dir_fsync):
+            status, body, _ = self.req('DELETE', f'/jobs/{jid}')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)['error'], 'storage_error')
+        persisted = json.loads((fg.folder(fg.JOBS[jid]) / 'job.json').read_text(encoding='utf-8'))
+        self.assertEqual(persisted['state'], 'cancelled')
+        self.assertEqual(fg.JOBS[jid]['state'], 'cancelled')
+        self.assertNotIn(jid, fg.QUEUE)
+
+        running = self.make_job('9' * 32, state='running')
+        calls['n'] = 0
+        with mock.patch.object(fg.os, 'fsync', side_effect=fail_dir_fsync):
+            status, body, _ = self.req('DELETE', f'/jobs/{running["job_id"]}')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)['error'], 'storage_error')
+        persisted_run = json.loads((fg.folder(running) / 'job.json').read_text(encoding='utf-8'))
+        self.assertTrue(persisted_run.get('cancel_requested'))
+        self.assertTrue(running.get('cancel_requested'))
 
 
 if __name__ == '__main__':

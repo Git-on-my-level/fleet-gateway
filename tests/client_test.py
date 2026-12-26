@@ -209,6 +209,12 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.cli('log', JID).stdout, 'log "line"\n')
         self.assertEqual(json.loads(self.cli('log', JID, '--json').stdout),
                          {'job_id': JID, 'truncated': False, 'log': 'log "line"\n'})
+        self.route('GET', f'/jobs/{JID}/log', b'cut\n', X_Log_Truncated='true')
+        self.assertEqual(json.loads(self.cli('log', JID, '--json').stdout),
+                         {'job_id': JID, 'truncated': True, 'log': 'cut\n'})
+        self.route('GET', f'/jobs/{JID}/log', b'notcut\n', X_Log_Truncated='true-ish')
+        self.assertEqual(json.loads(self.cli('log', JID, '--json').stdout),
+                         {'job_id': JID, 'truncated': False, 'log': 'notcut\n'})
         self.assertEqual(self.cli('run', 'true', '--no-wait').stdout, JID + '\n')
 
     def test_request_body(self):
@@ -226,8 +232,20 @@ class ClientTest(unittest.TestCase):
                 item = tarfile.TarInfo(member)
                 item.size = 2
                 tar.addfile(item, io.BytesIO(b'hi'))
+        nul_member = io.BytesIO()
+        with tarfile.open(fileobj=nul_member, mode='w:gz', format=tarfile.PAX_FORMAT) as tar:
+            item = tarfile.TarInfo('..\x00/foo')
+            item.size = 2
+            tar.addfile(item, io.BytesIO(b'hi'))
+        slash_file = io.BytesIO()
+        with tarfile.open(fileobj=slash_file, mode='w:gz', format=tarfile.PAX_FORMAT) as tar:
+            item = tarfile.TarInfo('dirlike/')
+            item.type = tarfile.REGTYPE
+            item.size = 2
+            tar.addfile(item, io.BytesIO(b'hi'))
         for data, message in ((archive('../evil'), 'unsafe tar member'), (archive(''), 'unsafe tar member'),
-                              (archive('.'), 'unsafe tar member'), (b'junk', 'invalid artifact'),
+                              (archive('.'), 'unsafe tar member'), (nul_member.getvalue(), 'unsafe tar member'),
+                              (slash_file.getvalue(), 'unsafe tar member'), (b'junk', 'invalid artifact'),
                               (conflict.getvalue(), 'artifact extraction failed')):
             self.route('GET', path, data)
             self.assertIn(message, self.error('run', 'true', expected=4, code='artifact_refused')['message'])
@@ -236,6 +254,34 @@ class ClientTest(unittest.TestCase):
         self.cli('run', 'true')
         self.assertEqual((self.tmp / f'fleet-run-artifacts-{JID}/hi.txt').read_text(), 'hi')
         self.assertIn('already exists', self.error('run', 'true', expected=4, code='artifact_refused')['message'])
+
+    def test_curl_meta_edge_cases_and_malformed_json_fields(self):
+        # Single-token meta ("000") or all-zero bytes ("000 000") must not mark write_sent=True.
+        for meta in ('000', '000 000'):
+            with self.subTest(meta=meta):
+                (self.tmp / 'bin').mkdir(exist_ok=True)
+                curl = self.tmp / 'bin/curl'
+                curl.write_text(f'#!/bin/sh\nprintf "{meta}"; echo "curl: (7) failed" >&2; exit 7\n')
+                curl.chmod(0o755)
+                saved_path = self.env['PATH']
+                self.env['PATH'] = f"{self.tmp / 'bin'}:{saved_path}"
+                try:
+                    value = self.error('run', 'true', expected=6, code='transport')
+                    self.assertFalse(value['write_sent'])
+                finally:
+                    self.env['PATH'] = saved_path
+
+        # Non-scalar JSON fields must fail closed as bad_response (exit 6).
+        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': ['succeeded']})
+        self.error('status', JID, expected=6, code='bad_response')
+
+        # Non-list artifacts field must not trigger a bogus download.
+        self.route('POST', '/jobs', {'job_id': JID}, 202)
+        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': 'succeeded', 'exit_code': 0,
+                                           'artifacts': 'not-a-list-work.tar.gz'})
+        self.route('GET', f'/jobs/{JID}/log', b'ok\n')
+        self.cli('run', 'true')
+        self.assertFalse((self.tmp / f'fleet-run-artifacts-{JID}').exists())
 
 
 if __name__ == '__main__':
