@@ -624,11 +624,35 @@ class GatewayHttpTest(GatewayTestBase):
         self.assertEqual(fg.JOBS[jid_sync]['state'], 'cancelled')
         self.assertNotIn(jid_sync, fg.QUEUE)
 
-        # Worker fail-closed on start save error still lets subsequent DELETE cancel cleanly.
+        # Waiting DELETE on a running job must return 503 (not 200) if finish() fails dir fsync.
+        sync_run = self.make_job('c' * 32, state='running')
+        del_resp = []
+        t_del = threading.Thread(target=lambda: del_resp.append(self.req('DELETE', f'/jobs/{sync_run["job_id"]}')))
+        t_del.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with fg.CV:
+                if sync_run.get('cancel_requested'):
+                    with self.fail_fsync(2), self.assertRaises(OSError):
+                        fg.finish(sync_run, 'cancelled', 'cancelled')
+                    break
+            time.sleep(0.01)
+        t_del.join(timeout=5)
+        self.assertEqual(len(del_resp), 1)
+        self.assertEqual((del_resp[0][0], json.loads(del_resp[0][1])['error']), (503, 'storage_error'))
+        self.assertNotIn('_sync_error', json.loads(self.req('GET', f'/jobs/{sync_run["job_id"]}')[1]))
+
+        # Worker abort on start save error sets STOP, invokes on_abort, fails /health and POST /jobs with 503.
         jid2 = json.loads(self.req('POST', '/jobs', {'script': 'echo w'})[1])['job_id']
+        aborted = []
         with mock.patch.object(fg, 'save', side_effect=OSError('disk full')), contextlib.redirect_stderr(io.StringIO()):
-            fg.worker()
-        self.assertEqual((fg.ACTIVE, fg.JOBS[jid2]['state']), (jid2, 'queued'))
+            fg.worker(on_abort=lambda: aborted.append(True))
+        self.assertEqual((fg.ACTIVE, fg.JOBS[jid2]['state'], fg.STOP.is_set(), aborted), (jid2, 'queued', True, [True]))
+        self.assertEqual((self.req('GET', '/health')[0], json.loads(self.req('GET', '/health')[1])['error']),
+                         (503, 'gateway_shutting_down'))
+        self.assertEqual((self.req('POST', '/jobs', {'script': 'echo x'})[0],
+                          json.loads(self.req('POST', '/jobs', {'script': 'echo x'})[1])['error']),
+                         (503, 'gateway_shutting_down'))
         code, raw, _ = self.req('DELETE', f'/jobs/{jid2}')
         self.assertEqual((code, json.loads(raw)['state']), (200, 'cancelled'))
 

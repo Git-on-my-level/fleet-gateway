@@ -251,12 +251,18 @@ def finish(job, state, reason=None):
         updated['reason'] = {'code': reason}
     else:
         updated.pop('reason', None)
+    updated.pop('_sync_error', None)
     def apply():
         job.clear()
         job.update(updated)
         audit('finished', job)
+    try:
+        save(updated, apply)
+    except OSError:
+        job['_sync_error'] = True
         CV.notify_all()
-    save(updated, apply)
+        raise
+    CV.notify_all()
 
 
 def execute(job):
@@ -367,7 +373,7 @@ def execute(job):
             finish(job, state, reason)
 
 
-def worker():
+def worker(on_abort=None):
     global ACTIVE
     while not STOP.is_set():
         try:
@@ -384,8 +390,13 @@ def worker():
                 save(updated, lambda: job.update(updated))
             execute(job)
         except Exception as exc:
-            # Fail closed: do not release the worker on unexpected persistence errors.
+            # Fail closed: stop accepting work and shut down for supervisor restart.
             print(f'worker stopped: {exc}', file=sys.stderr, flush=True)
+            STOP.set()
+            with CV:
+                CV.notify_all()
+            if on_abort:
+                on_abort()
             return
         with CV:
             ACTIVE = None
@@ -559,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
             if not job:
                 err = (404, {'error': 'not_found'})
             elif len(parts) == 3:
-                snapshot = {k: v for k, v in job.items() if k not in ('manifest', 'idempotency_key')}
+                snapshot = {k: v for k, v in job.items() if not k.startswith('_') and k not in ('manifest', 'idempotency_key')}
             else:
                 path = None
                 if len(parts) == 4 and parts[3] == 'log':
@@ -644,9 +655,14 @@ class Handler(BaseHTTPRequestHandler):
                         if not job.get('cancel_requested'):
                             save({**job, 'cancel_requested': True}, lambda: job.update(cancel_requested=True))
                         # The worker owns create/start/kill sequencing; avoid a create-vs-kill race.
-                        done = CV.wait_for(lambda: job['state'] != 'running', timeout=25)
-                        resp = (200, {'job_id': job['job_id'], 'state': job['state']}) if done else (
-                            202, {'job_id': job['job_id'], 'state': 'cancelling'})
+                        done = CV.wait_for(lambda: job['state'] != 'running' or job.get('_sync_error'), timeout=25)
+                        if job.get('_sync_error'):
+                            resp = (503, {'error': 'storage_error', 'detail': 'job state sync failed'})
+                        else:
+                            resp = (200, {'job_id': job['job_id'], 'state': job['state']}) if done else (
+                                202, {'job_id': job['job_id'], 'state': 'cancelling'})
+                    elif job.get('_sync_error'):
+                        resp = (503, {'error': 'storage_error', 'detail': 'job state sync failed'})
                     else:
                         resp = (200, {'job_id': job['job_id'], 'state': job['state']})
                 except OSError as exc:
@@ -702,7 +718,7 @@ def main():
             while not sweep_orphans():
                 if STOP.wait(2):
                     return
-            worker()
+            worker(on_abort=server.shutdown)
         server = ThreadingHTTPServer((bind, PORT), Handler)
         server.daemon_threads = True
         def stop(_signum, _frame):
