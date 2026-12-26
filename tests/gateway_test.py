@@ -1311,6 +1311,20 @@ class GatewayHttpTest(GatewayTestBase):
         self.assertEqual(status, 408)
         self.assertEqual(json.loads(body)['error'], 'request_timeout')
 
+    def test_load_state_skips_symlinked_jobs_dir(self):
+        outside = Path(self.tmp.name) / 'outside_storage'
+        outside_entry = outside / ('a' * 32)
+        outside_entry.mkdir(parents=True)
+        marker = outside_entry / 'important.txt'
+        marker.write_text('keep me', encoding='utf-8')
+        jobs_dir = fg.ROOT / 'jobs'
+        if jobs_dir.exists():
+            jobs_dir.rmdir()
+        jobs_dir.symlink_to(outside)
+        fg.load_state()
+        self.assertTrue(marker.exists())
+        self.assertEqual(marker.read_text(encoding='utf-8'), 'keep me')
+
 
 if __name__ == '__main__':
     unittest.main()

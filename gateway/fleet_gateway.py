@@ -765,7 +765,7 @@ def load_state():
         KEYS.update(json.loads((ROOT / 'idempotency.json').read_text(encoding='utf-8')))
     keys_changed = False
     jobs_dir = ROOT / 'jobs'
-    if jobs_dir.is_dir():
+    if not ROOT.is_symlink() and not jobs_dir.is_symlink() and jobs_dir.is_dir():
         for entry in jobs_dir.iterdir():
             if entry.is_symlink() or not entry.is_dir():
                 continue
