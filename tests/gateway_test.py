@@ -595,8 +595,8 @@ class GatewayHttpTest(GatewayTestBase):
         self.assertEqual(data, b'')
         self.assertEqual(hdrs.get('Content-Length'), '0')
 
-        for bad in ('offset=-1', 'offset=', 'offset=abc', 'offset=1&offset=2', 'offset=1_0'):
-            with self.subTest(query=bad):
+        for bad in ('offset=-1', 'offset=', 'offset=abc', 'offset=1&offset=2', 'offset=1_0', 'offset=' + '9' * 4301):
+            with self.subTest(query=bad[:32]):
                 status, data, _ = self.req('GET', f'/jobs/{job["job_id"]}/log?{bad}')
                 self.assertEqual(status, 400)
                 self.assertEqual(json.loads(data)['error'], 'invalid_offset')

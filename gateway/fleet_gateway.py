@@ -507,9 +507,13 @@ class Handler(BaseHTTPRequestHandler):
                     if len(offsets) != 1 or not offsets[0].isascii() or not offsets[0].isdigit():
                         err = (400, {'error': 'invalid_offset'})
                     else:
-                        offset = int(offsets[0])
-                        path = folder(job) / 'log'
-                        content_type = 'text/plain; charset=utf-8'
+                        try:
+                            offset = int(offsets[0])
+                        except ValueError:
+                            err = (400, {'error': 'invalid_offset'})
+                        else:
+                            path = folder(job) / 'log'
+                            content_type = 'text/plain; charset=utf-8'
                 elif len(parts) >= 5 and parts[3] == 'artifacts':
                     name = unquote('/'.join(parts[4:]))
                     entry = job['manifest'].get(name)
@@ -554,7 +558,10 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
 
     def do_DELETE(self):
-        parts = urlsplit(self.path).path.split('/')
+        try:
+            parts = urlsplit(self.path).path.split('/')
+        except ValueError:
+            return self.send(404, {'error': 'not_found'})
         with CV:
             job = JOBS.get(parts[2]) if len(parts) == 3 and parts[1] == 'jobs' else None
             if not job:
