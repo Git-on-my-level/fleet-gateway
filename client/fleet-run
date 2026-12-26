@@ -180,27 +180,16 @@ fail_request() {
     fi
     fail "$1" "$2" "$3" "$next" "$retryable"
 }
-nonzero() {
-    case "$1" in
-        ''|*[!0123456789.,]*) return 1 ;;
-        *[123456789]*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
 request() {
-    local method=$1 path=$2 output=$3 meta code bytes uploaded pretransfer progressed detail rc=0
+    local method=$1 path=$2 output=$3 meta code rest progressed detail rc=0
     shift 3
     rm -f "$tmp/headers" "$tmp/curl" "$output"
     meta=$(curl --silent --show-error --connect-timeout 5 --max-time 40 -D "$tmp/headers" -o "$output" \
         -w '%{http_code} %{size_request} %{size_upload} %{time_pretransfer}' -X "$method" "$host$path" "$@" 2>"$tmp/curl") || rc=$?
-    code=; bytes=0; uploaded=0; pretransfer=0; progressed=0
-    read -r code bytes uploaded pretransfer _ <<< "$meta" || true
-    if nonzero "$bytes" || nonzero "$uploaded" || nonzero "$pretransfer"; then
-        progressed=1
-    fi
-    if [ "$method" != GET ] && [ "$progressed" -eq 1 ]; then
-        sent=true
-    fi
+    code=; rest=; progressed=0
+    read -r code rest <<< "$meta" || true
+    case "$rest" in *[!0123456789.,\ ]*) ;; *[123456789]*) progressed=1 ;; esac
+    [ "$method" = GET ] || [ "$progressed" -eq 0 ] || sent=true
     if [ "$rc" -ne 0 ]; then
         detail=$(sed -e '1s/^curl: ([0-9]*) //' -e '1q' "$tmp/curl")
         detail=${detail:-"curl exit $rc"}
@@ -216,23 +205,19 @@ request() {
     case "$code" in 2??) return ;; esac
     # These responses mean the gateway refused the write.
     case "$method:$code" in GET:*) ;; *:4??|*:503) sent=false ;; esac
-    detail=$(python3 -c 'import json,os,sys
-body = ""
+    detail=$(python3 -c 'import json,pathlib,sys
+body = after = ""
 try:
-    with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
-        d = json.load(f)
+    d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"))
     if isinstance(d, dict):
-        body = " ".join(p for p in (["" if d.get("error") is None else str(d["error"])] + [k + "=false" for k, v in d.items() if v is False]) if p)
-except (OSError, ValueError):
-    pass
-after = ""
-if os.path.exists(sys.argv[2]):
-    with open(sys.argv[2], encoding="latin-1") as hf:
-        for line in hf.read().splitlines():
-            if ":" in line and line.split(":", 1)[0].strip().lower() == "retry-after":
-                after = line.split(":", 1)[1].strip()
-                break
-print((" (retry after " + after + "s)" if after else "") + (" " + body if body else ""))' "$output" "$tmp/headers" 2>/dev/null) || detail=
+        body = " ".join(p for p in (["" if d.get("error") is None else str(d["error"])] + [f"{k}=false" for k, v in d.items() if v is False]) if p)
+except (OSError, ValueError): pass
+if pathlib.Path(sys.argv[2]).exists():
+    for line in pathlib.Path(sys.argv[2]).read_text(encoding="latin-1").splitlines():
+        k, sep, v = line.partition(":")
+        if sep and k.strip().lower() == "retry-after":
+            after = v.strip(); break
+print((f" (retry after {after}s)" if after else "") + (f" {body}" if body else ""))' "$output" "$tmp/headers" 2>/dev/null) || detail=
     detail="HTTP $code$detail"
     case "$code:$path" in
         400:*|413:*) next="fleet-run help $verb"; fail_request 2 rejected "$detail" false ;;
@@ -244,17 +229,13 @@ print((" (retry after " + after + "s)" if after else "") + (" " + body if body e
 }
 bad_response() { fail_request 6 bad_response 'unexpected response; is this a fleet gateway?' false; }
 field() {
-    python3 -c 'import json,sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    d = json.load(f)
-if not isinstance(d, dict) or sys.argv[2] not in d or isinstance(d[sys.argv[2]], (dict, list)):
-    sys.exit(1)
+    python3 -c 'import json,pathlib,sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not isinstance(d, dict) or sys.argv[2] not in d or isinstance(d[sys.argv[2]], (dict, list)): sys.exit(1)
 print(d[sys.argv[2]])' "$1" "$2" 2>/dev/null || bad_response
 }
 emit() {
-    python3 -c 'import json,sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    print(json.dumps(json.load(f), separators=(",", ":")))' \
+    python3 -c 'import json,pathlib,sys; print(json.dumps(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")), separators=(",", ":")))' \
         "$1" > "$tmp/out" 2>/dev/null || bad_response
     cat "$tmp/out"
 }
@@ -263,14 +244,10 @@ case "$verb" in
     health|whoami) request GET "/$verb" "$tmp/body"; emit "$tmp/body"; exit 0 ;;
     log) request GET "/jobs/$arg/log" "$tmp/body"
         if [ "$json" -eq 0 ]; then cat "$tmp/body"; exit 0; fi
-        python3 -c 'import json,os,sys
-hdrs = []
-if os.path.exists(sys.argv[3]):
-    with open(sys.argv[3], encoding="latin-1") as hf:
-        hdrs = hf.read().splitlines()
-trunc = any(h.split(":", 1)[0].strip().lower() == "x-log-truncated" and h.split(":", 1)[1].strip().lower() == "true" for h in hdrs if ":" in h)
-with open(sys.argv[1], "rb") as f:
-    log = f.read().decode("utf-8", "replace")
+        python3 -c 'import json,pathlib,sys
+hdrs = pathlib.Path(sys.argv[3]).read_text(encoding="latin-1").splitlines() if pathlib.Path(sys.argv[3]).exists() else []
+trunc = any(h.partition(":")[0].strip().lower() == "x-log-truncated" and h.partition(":")[2].strip().lower() == "true" for h in hdrs)
+log = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8", "replace")
 print(json.dumps(dict(job_id=sys.argv[2], truncated=trunc, log=log), separators=(",", ":")))' \
             "$tmp/body" "$arg" "$tmp/headers"
         exit 0 ;;
@@ -303,10 +280,7 @@ request GET "/jobs/$id/log" "$tmp/log"
 tail -n 30 "$tmp/log" >&2
 exit_code=$(field "$tmp/status" exit_code)
 echo "exit_code=$exit_code" >&2
-if python3 -c 'import json,sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    a = json.load(f).get("artifacts")
-sys.exit(not (isinstance(a, list) and "work.tar.gz" in a))' "$tmp/status" 2>/dev/null; then
+if python3 -c 'import json,pathlib,sys; a = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")).get("artifacts"); sys.exit(not (isinstance(a, list) and "work.tar.gz" in a))' "$tmp/status" 2>/dev/null; then
     request GET "/jobs/$id/artifacts/work.tar.gz" "$tmp/work.tar.gz"
     refused=0
     # Validate the archive, paths AND member types before BSD/GNU tar extraction.

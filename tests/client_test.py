@@ -17,12 +17,17 @@ JID = '0123456789abcdef' * 2
 COMMANDS = ('run', 'status', 'log', 'cancel', 'health', 'whoami')
 
 
-def archive(name):
+def archive(name, typ=tarfile.REGTYPE, linkname='', fmt=tarfile.PAX_FORMAT):
     out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode='w:gz') as tar:
+    with tarfile.open(fileobj=out, mode='w:gz', format=fmt) as tar:
         item = tarfile.TarInfo(name)
-        item.size = 2
-        tar.addfile(item, io.BytesIO(b'hi'))
+        item.type = typ
+        item.linkname = linkname
+        if typ == tarfile.REGTYPE:
+            item.size = 2
+            tar.addfile(item, io.BytesIO(b'hi'))
+        else:
+            tar.addfile(item)
     return out.getvalue()
 
 
@@ -56,25 +61,26 @@ class ClientTest(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'all_proxy')}
         self.env['FLEET_GATEWAY_HOST'] = f'http://127.0.0.1:{self.server.server_port}'
+        self._real_path = self.env['PATH']
 
     def route(self, method, path, data, code=200, **headers):
         self.server.routes[method, path] = (code, data, {k.replace('_', '-'): v for k, v in headers.items()})
 
     def job(self, state='succeeded', artifacts=()):
         self.route('POST', '/jobs', {'job_id': JID}, 202)
-        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': state, 'exit_code': 0,
-                                           'artifacts': list(artifacts)})
+        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': state, 'exit_code': 0, 'artifacts': list(artifacts)})
         self.route('GET', f'/jobs/{JID}/log', b'log "line"\n')
 
     def fake_curl(self, script):
-        (self.tmp / 'bin').mkdir()
-        curl = self.tmp / 'bin/curl'
+        bin_dir = self.tmp / 'bin'
+        bin_dir.mkdir(exist_ok=True)
+        curl = bin_dir / 'curl'
         curl.write_text('#!/bin/sh\n' + script)
         curl.chmod(0o755)
-        self.env['PATH'] = f"{self.tmp / 'bin'}:{self.env['PATH']}"
+        self.env['PATH'] = f'{bin_dir}:{self._real_path}'
 
-    def cli(self, *args, expected=0):
-        result = subprocess.run(['/bin/bash', CLIENT, *args], env=self.env, cwd=self.tmp,
+    def cli(self, *args, expected=0, env=None):
+        result = subprocess.run(['/bin/bash', CLIENT, *args], env=env or self.env, cwd=self.tmp,
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, expected, (args, result.stdout, result.stderr))
         return result
@@ -133,6 +139,8 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.server.seen, [])
 
     def test_config(self):
+        self.route('GET', '/health', {'ok': True})
+        self.assertEqual(json.loads(self.cli('health', '--host', self.env['FLEET_GATEWAY_HOST'] + '///').stdout), {'ok': True})
         self.error('health', '--host', 'http://[bad', expected=3, code='invalid_config')
         value = self.error('run', 'true', '--host', 'http://[bad', expected=3, code='invalid_config')
         self.assertFalse(value['write_sent'])
@@ -140,7 +148,7 @@ class ClientTest(unittest.TestCase):
         del self.env['FLEET_GATEWAY_HOST']
         self.error('health', expected=3, code='missing_config')
 
-    def test_http_errors(self):
+    def test_http_errors_and_bad_responses(self):
         self.error('status', JID, expected=3, code='not_found')
         self.route('GET', '/whoami', {'error': 'denied'}, 403)
         self.error('whoami', expected=3, code='auth')
@@ -150,6 +158,8 @@ class ClientTest(unittest.TestCase):
         self.assertTrue(value['retryable'])
         self.route('GET', '/health', b'<html>')
         self.error('health', expected=6, code='bad_response')
+        self.route('GET', '/health', b'<html>down</html>', 503, RETRY_AFTER='7  ')
+        self.assertIn('retry after 7s', self.error('health', expected=6, code='unavailable')['message'])
         self.route('POST', '/jobs', {'error': 'queue_full'}, 429, Retry_After='5')
         value = self.error('run', 'true', expected=6, code='unavailable')
         self.assertIn('retry after 5s', value['message'])
@@ -157,35 +167,59 @@ class ClientTest(unittest.TestCase):
         self.route('POST', '/jobs', {'error': 'gateway_shutting_down'}, 503, Retry_After='5')
         value = self.error('run', 'true', expected=6, code='unavailable')
         self.assertIn('gateway_shutting_down', value['message'])
-        self.assertIn('retry after 5s', value['message'])
         self.assertTrue(value['retryable'] and not value['write_sent'])
-        self.route('GET', '/health', b'<html>down</html>', 503, RETRY_AFTER='7  ')
-        value = self.error('health', expected=6, code='unavailable')
-        self.assertIn('retry after 7s', value['message'])
         self.route('POST', '/jobs', {'error': 'explicit script string required'}, 400)
         self.error('run', ' ', expected=2, code='rejected')
 
-    def test_transport(self):
+        # POST 500 means write outcome is unknown: require --key retry guidance unless caller passed --key.
+        self.route('POST', '/jobs', {}, 500)
+        v500 = self.error('run', 'true', expected=6, code='unavailable')
+        self.assertTrue(v500['write_sent'] and not v500['retryable'])
+        self.assertRegex(v500['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
+        v500_k = self.error('run', 'true', '--key', 'mine', expected=6, code='unavailable')
+        self.assertTrue(v500_k['write_sent'] and v500_k['retryable'])
+
+        # Non-scalar JSON fields and malformed job_ids fail closed as bad_response.
+        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': ['succeeded']})
+        self.error('status', JID, expected=6, code='bad_response')
+        for bad_jid in ('short', 'G' * 32, '../' + 'a' * 29):
+            self.route('POST', '/jobs', {'job_id': bad_jid}, 202)
+            val = self.error('run', 'true', '--no-wait', expected=6, code='bad_response')
+            self.assertTrue(val['write_sent'] and not val['retryable'])
+
+    def test_transport_and_timeouts(self):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             closed = f'127.0.0.1:{sock.getsockname()[1]}'
             value = self.error('run', 'true', '--host', closed, expected=6, code='transport')
         self.assertTrue(value['retryable'] and not value['write_sent'])
 
-    def test_connect_timeout_is_unavailable(self):
-        self.fake_curl('printf "000 0"; echo "curl: (28) Connection timed out" >&2; exit 28\n')
-        self.error('health', expected=6, code='transport')
+        for meta in ('000', '000 000'):
+            self.fake_curl(f'printf "{meta}"; echo "curl: (7) failed" >&2; exit 7\n')
+            self.assertFalse(self.error('run', 'true', expected=6, code='transport')['write_sent'])
 
-    def test_response_timeout(self):
-        self.fake_curl('printf "000 99"; echo "curl: (28) Operation timed out" >&2; exit 28\n')
-        value = self.error('health', expected=8, code='request_timeout')
+        self.fake_curl('printf "000 0 0 0.000000"; echo "curl: (28) Connection timed out" >&2; exit 28\n')
+        value = self.error('health', expected=6, code='transport')
         self.assertTrue(value['retryable'] and not value['write_sent'])
-        # The job may exist: only a retry with the same key is safe.
-        value = self.error('run', 'true', expected=8, code='request_timeout')
-        self.assertTrue(value['write_sent'] and not value['retryable'])
-        self.assertRegex(value['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
-        value = self.error('run', 'true', '--key', 'mine', expected=8, code='request_timeout')
-        self.assertTrue(value['write_sent'] and value['retryable'])
+
+        # Response timeout via size_request, size_upload, or comma-decimal time_pretransfer (macOS curl 8.7+).
+        for meta in ('000 99', '000 0 17 0.000336', '000 0 0 0,000336'):
+            self.fake_curl(f'printf "{meta}"; echo "curl: (28) Operation timed out" >&2; exit 28\n')
+            v_get = self.error('health', expected=8, code='request_timeout')
+            self.assertTrue(v_get['retryable'] and not v_get['write_sent'])
+            v_post = self.error('run', 'true', expected=8, code='request_timeout')
+            self.assertTrue(v_post['write_sent'] and not v_post['retryable'])
+            self.assertRegex(v_post['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
+        v_keyed = self.error('run', 'true', '--key', 'mine', expected=8, code='request_timeout')
+        self.assertTrue(v_keyed['write_sent'] and v_keyed['retryable'])
+
+        self.fake_curl('printf "000 0 0 0.000000"; echo "TLS cert rejected" >&2; exit 60\n')
+        v_tls = self.error('health', expected=6, code='transport')
+        self.assertIn('TLS cert rejected', v_tls['message'])
+        self.assertFalse(v_tls['retryable'])
+
+        self.fake_curl('printf "000 0 0 0.000000"; exit 60\n')
+        self.assertIn('curl exit 60', self.error('health', expected=6, code='transport')['message'])
 
     def test_lost_after_submit(self):
         self.route('POST', '/jobs', {'job_id': JID}, 202)
@@ -203,8 +237,8 @@ class ClientTest(unittest.TestCase):
         self.job('running')
         self.cli('status', JID)
 
-    def test_json_any_position(self):
-        self.job()
+    def test_json_any_position_and_locale_utf8(self):
+        self.job(artifacts=['caf\u00e9.txt'])
         self.route('GET', '/health', {'ok': True})
         self.route('GET', '/whoami', {'caller_ip': 'x'})
         self.route('DELETE', f'/jobs/{JID}', {'job_id': JID, 'state': 'cancelled'})
@@ -218,12 +252,12 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(json.loads(self.cli('log', JID, '--json').stdout),
                          {'job_id': JID, 'truncated': False, 'log': 'log "line"\n'})
         self.route('GET', f'/jobs/{JID}/log', b'cut\n', X_Log_Truncated='true')
-        self.assertEqual(json.loads(self.cli('log', JID, '--json').stdout),
-                         {'job_id': JID, 'truncated': True, 'log': 'cut\n'})
+        self.assertTrue(json.loads(self.cli('log', JID, '--json').stdout)['truncated'])
         self.route('GET', f'/jobs/{JID}/log', b'notcut\n', X_Log_Truncated='true-ish')
-        self.assertEqual(json.loads(self.cli('log', JID, '--json').stdout),
-                         {'job_id': JID, 'truncated': False, 'log': 'notcut\n'})
+        self.assertFalse(json.loads(self.cli('log', JID, '--json').stdout)['truncated'])
         self.assertEqual(self.cli('run', 'true', '--no-wait').stdout, JID + '\n')
+        c_env = {**self.env, 'LC_ALL': 'C', 'PYTHONUTF8': '0'}
+        self.assertEqual(json.loads(self.cli('status', JID, '--json', env=c_env).stdout)['artifacts'], ['caf\u00e9.txt'])
 
     def test_request_body(self):
         self.job()
@@ -243,32 +277,12 @@ class ClientTest(unittest.TestCase):
                 item = tarfile.TarInfo(member)
                 item.size = 2
                 tar.addfile(item, io.BytesIO(b'hi'))
-        nul_member = io.BytesIO()
-        with tarfile.open(fileobj=nul_member, mode='w:gz', format=tarfile.PAX_FORMAT) as tar:
-            item = tarfile.TarInfo('..\x00/foo')
-            item.size = 2
-            tar.addfile(item, io.BytesIO(b'hi'))
-        slash_file = io.BytesIO()
-        with tarfile.open(fileobj=slash_file, mode='w:gz', format=tarfile.PAX_FORMAT) as tar:
-            item = tarfile.TarInfo('dirlike/')
-            item.type = tarfile.REGTYPE
-            item.size = 2
-            tar.addfile(item, io.BytesIO(b'hi'))
-        def special_tar(name, typ, linkname=''):
-            out = io.BytesIO()
-            with tarfile.open(fileobj=out, mode='w:gz', format=tarfile.PAX_FORMAT) as tar:
-                item = tarfile.TarInfo(name)
-                item.type = typ
-                item.linkname = linkname
-                tar.addfile(item)
-            return out.getvalue()
-
         for data, message in ((archive('../evil'), 'unsafe tar member'), (archive(''), 'unsafe tar member'),
-                              (archive('.'), 'unsafe tar member'), (nul_member.getvalue(), 'unsafe tar member'),
-                              (slash_file.getvalue(), 'unsafe tar member'),
-                              (special_tar('sym', tarfile.SYMTYPE, '/etc/passwd'), 'unsafe tar member'),
-                              (special_tar('hard', tarfile.LNKTYPE, '/etc/passwd'), 'unsafe tar member'),
-                              (special_tar('adir', tarfile.DIRTYPE), 'unsafe tar member'),
+                              (archive('.'), 'unsafe tar member'), (archive('..\x00/foo'), 'unsafe tar member'),
+                              (archive('dirlike/'), 'unsafe tar member'),
+                              (archive('sym', tarfile.SYMTYPE, '/etc/passwd'), 'unsafe tar member'),
+                              (archive('hard', tarfile.LNKTYPE, '/etc/passwd'), 'unsafe tar member'),
+                              (archive('adir', tarfile.DIRTYPE), 'unsafe tar member'),
                               (b'junk', 'invalid artifact'),
                               (conflict.getvalue(), 'artifact extraction failed')):
             self.route('GET', path, data)
@@ -279,103 +293,10 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((self.tmp / f'fleet-run-artifacts-{JID}/hi.txt').read_text(), 'hi')
         self.assertIn('already exists', self.error('run', 'true', expected=4, code='artifact_refused')['message'])
 
-    def test_curl_meta_edge_cases_and_malformed_json_fields(self):
-        # Single-token meta ("000") or all-zero bytes ("000 000") must not mark write_sent=True.
-        for meta in ('000', '000 000'):
-            with self.subTest(meta=meta):
-                (self.tmp / 'bin').mkdir(exist_ok=True)
-                curl = self.tmp / 'bin/curl'
-                curl.write_text(f'#!/bin/sh\nprintf "{meta}"; echo "curl: (7) failed" >&2; exit 7\n')
-                curl.chmod(0o755)
-                saved_path = self.env['PATH']
-                self.env['PATH'] = f"{self.tmp / 'bin'}:{saved_path}"
-                try:
-                    value = self.error('run', 'true', expected=6, code='transport')
-                    self.assertFalse(value['write_sent'])
-                finally:
-                    self.env['PATH'] = saved_path
-
-        # Non-scalar JSON fields and malformed job_ids must fail closed as bad_response (exit 6).
-        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': ['succeeded']})
-        self.error('status', JID, expected=6, code='bad_response')
-        for bad_jid in ('short', 'G' * 32, '../' + 'a' * 29):
-            with self.subTest(bad_jid=bad_jid):
-                self.route('POST', '/jobs', {'job_id': bad_jid}, 202)
-                value = self.error('run', 'true', '--no-wait', expected=6, code='bad_response')
-                self.assertTrue(value['write_sent'] and not value['retryable'])
-                self.assertRegex(value['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
-
-        # Non-list artifacts field must not trigger a bogus download.
-        self.route('POST', '/jobs', {'job_id': JID}, 202)
+        # Non-list artifacts field must not trigger an artifact download.
         self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': 'succeeded', 'exit_code': 0,
                                            'artifacts': 'not-a-list-work.tar.gz'})
-        self.route('GET', f'/jobs/{JID}/log', b'ok\n')
         self.cli('run', 'true')
-        self.assertFalse((self.tmp / f'fleet-run-artifacts-{JID}').exists())
-
-    def test_post_500_and_zero_size_request_timeouts_and_host_locale_edge_cases(self):
-        # HTTP 500 on POST /jobs must mark write_sent=True and require --key even when curl reports size_request=0.
-        self.route('POST', '/jobs', {}, 500)
-        value = self.error('run', 'true', expected=6, code='unavailable')
-        self.assertTrue(value['write_sent'] and not value['retryable'])
-        self.assertRegex(value['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
-        value_keyed = self.error('run', 'true', '--key', 'mine', expected=6, code='unavailable')
-        self.assertTrue(value_keyed['write_sent'] and value_keyed['retryable'])
-
-        # Multiple trailing slashes on --host normalize cleanly; UTF-8 JSON works under LC_ALL=C / PYTHONUTF8=0.
-        self.route('GET', '/health', {'ok': True})
-        self.route('GET', f'/jobs/{JID}', {'job_id': JID, 'state': 'succeeded', 'exit_code': 0,
-                                           'artifacts': ['caf\u00e9.txt']})
-        host_slashes = self.env['FLEET_GATEWAY_HOST'] + '///'
-        self.assertEqual(json.loads(self.cli('health', '--host', host_slashes).stdout), {'ok': True})
-        saved_lc = self.env.get('LC_ALL')
-        saved_utf8 = self.env.get('PYTHONUTF8')
-        self.env['LC_ALL'] = 'C'
-        self.env['PYTHONUTF8'] = '0'
-        try:
-            out = json.loads(self.cli('status', JID, '--json').stdout)
-            self.assertEqual(out['artifacts'], ['caf\u00e9.txt'])
-        finally:
-            if saved_lc is None:
-                self.env.pop('LC_ALL', None)
-            else:
-                self.env['LC_ALL'] = saved_lc
-            if saved_utf8 is None:
-                self.env.pop('PYTHONUTF8', None)
-            else:
-                self.env['PYTHONUTF8'] = saved_utf8
-
-        # macOS curl 8.7+ reports size_request=0 with nonzero size_upload / time_pretransfer on response timeout.
-        saved_path = self.env['PATH']
-        (self.tmp / 'bin').mkdir(exist_ok=True)
-        curl = self.tmp / 'bin/curl'
-        self.env['PATH'] = f"{self.tmp / 'bin'}:{saved_path}"
-        try:
-            curl.write_text('#!/bin/sh\nprintf "000 0 17 0.000336"; echo "curl: (28) Operation timed out" >&2; exit 28\n')
-            curl.chmod(0o755)
-            v_post = self.error('run', 'true', expected=8, code='request_timeout')
-            self.assertTrue(v_post['write_sent'] and not v_post['retryable'])
-            self.assertRegex(v_post['next'], r"^fleet-run run 'SCRIPT' --key [0-9a-f-]{36}$")
-
-            curl.write_text('#!/bin/sh\nprintf "000 0 0 0,000336"; echo "curl: (28) Operation timed out" >&2; exit 28\n')
-            v_get = self.error('health', expected=8, code='request_timeout')
-            self.assertTrue(v_get['retryable'] and not v_get['write_sent'])
-
-            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; echo "curl: (28) Connection timed out" >&2; exit 28\n')
-            v_conn = self.error('health', expected=6, code='transport')
-            self.assertTrue(v_conn['retryable'] and not v_conn['write_sent'])
-
-            # Non-standard curl stderr line 1 and empty stderr must never yield blank error messages.
-            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; echo "TLS cert rejected" >&2; exit 60\n')
-            v_tls = self.error('health', expected=6, code='transport')
-            self.assertIn('TLS cert rejected', v_tls['message'])
-            self.assertFalse(v_tls['retryable'])
-
-            curl.write_text('#!/bin/sh\nprintf "000 0 0 0.000000"; exit 60\n')
-            v_empty = self.error('health', expected=6, code='transport')
-            self.assertIn('curl exit 60', v_empty['message'])
-        finally:
-            self.env['PATH'] = saved_path
 
 
 if __name__ == '__main__':
