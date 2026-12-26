@@ -504,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = None
                 if len(parts) == 4 and parts[3] == 'log':
                     offsets = parse_qs(parsed.query, keep_blank_values=True).get('offset', ['0'])
-                    if len(offsets) != 1 or not offsets[0].isascii() or not offsets[0].isdigit():
+                    if len(offsets) != 1 or len(offsets[0]) > 4000 or not offsets[0].isascii() or not offsets[0].isdigit():
                         err = (400, {'error': 'invalid_offset'})
                     else:
                         try:
