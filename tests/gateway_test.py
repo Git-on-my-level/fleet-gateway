@@ -1325,6 +1325,36 @@ class GatewayHttpTest(GatewayTestBase):
         self.assertTrue(marker.exists())
         self.assertEqual(marker.read_text(encoding='utf-8'), 'keep me')
 
+    def test_symlinked_worker_root_refuses_startup_and_skips_cleanup(self):
+        outside = self.tmp / 'outside_root'
+        outside_entry = outside / 'jobs' / ('b' * 32)
+        outside_entry.mkdir(parents=True)
+        marker = outside_entry / 'important.txt'
+        marker.write_text('keep root', encoding='utf-8')
+        symlink_root = self.tmp / 'worker_root_link'
+        symlink_root.symlink_to(outside)
+
+        # Direct load_state() with RAW_ROOT as symlink and ROOT as its resolved target must skip cleanup.
+        old_raw, old_root = fg.RAW_ROOT, fg.ROOT
+        try:
+            fg.RAW_ROOT = symlink_root
+            fg.ROOT = symlink_root.resolve()
+            fg.load_state()
+        finally:
+            fg.RAW_ROOT, fg.ROOT = old_raw, old_root
+        self.assertTrue(marker.exists())
+
+        # Subprocess startup with WORKER_ROOT pointing to a symlink must fail closed without deleting data.
+        env = dict(os.environ, WORKER_ROOT=str(symlink_root), FLEET_GATEWAY_BIND_HOST='127.0.0.1')
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parents[1] / 'gateway' / 'fleet_gateway.py')],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('must not be symlinks', proc.stderr)
+        self.assertTrue(marker.exists())
+        self.assertEqual(marker.read_text(encoding='utf-8'), 'keep root')
+
 
 if __name__ == '__main__':
     unittest.main()

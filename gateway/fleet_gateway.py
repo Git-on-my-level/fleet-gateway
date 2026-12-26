@@ -19,7 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 VERSION = '1.0.0'
-ROOT = Path(os.environ.get('WORKER_ROOT', '/var/lib/fleet-gateway')).resolve()
+RAW_ROOT = Path(os.environ.get('WORKER_ROOT', '/var/lib/fleet-gateway'))
+ROOT = RAW_ROOT.resolve()
 AUDIT = Path(os.environ.get('FLEET_GATEWAY_AUDIT', '/var/log/fleet-gateway/runs.jsonl'))
 IMAGE = os.environ.get('FLEET_GATEWAY_IMAGE', 'fleet-gateway-worker:1')
 PORT = int(os.environ.get('FLEET_GATEWAY_PORT', '9494'))
@@ -755,6 +756,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send(*resp)
 
 
+def _root_is_symlink():
+    if ROOT.is_symlink():
+        return True
+    try:
+        return RAW_ROOT.is_symlink() and RAW_ROOT.resolve() == ROOT
+    except OSError:
+        return RAW_ROOT.is_symlink()
+
+
 def load_state():
     now = time.time()
     try:
@@ -765,7 +775,7 @@ def load_state():
         KEYS.update(json.loads((ROOT / 'idempotency.json').read_text(encoding='utf-8')))
     keys_changed = False
     jobs_dir = ROOT / 'jobs'
-    if not ROOT.is_symlink() and not jobs_dir.is_symlink() and jobs_dir.is_dir():
+    if not _root_is_symlink() and not jobs_dir.is_symlink() and jobs_dir.is_dir():
         for entry in jobs_dir.iterdir():
             if entry.is_symlink() or not entry.is_dir():
                 continue
@@ -806,6 +816,8 @@ def main():
         sys.exit('No Tailscale IPv4; set FLEET_GATEWAY_BIND_HOST explicitly (fail closed).')
     if not 1 <= PORT <= 65535 or CAPACITY < 1 or RESERVE < 0 or RETENTION < 1:
         sys.exit('Invalid port, queue, reserve, or retention configuration')
+    if _root_is_symlink() or (ROOT / 'jobs').is_symlink():
+        sys.exit('WORKER_ROOT and WORKER_ROOT/jobs must not be symlinks')
     (ROOT / 'jobs').mkdir(parents=True, exist_ok=True)
     # Single process owns a root; prevents a second gateway reconciling live work.
     import fcntl
